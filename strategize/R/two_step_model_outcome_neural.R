@@ -2027,6 +2027,9 @@ neural_build_param_schema <- function(params,
   if (!is.null(params$W_to_cand)) {
     param_names <- c(param_names, "W_to_cand")
   }
+  if (!is.null(params$W_to_cand_rdev)) {
+    param_names <- c(param_names, "W_to_cand_rdev")
+  }
   if (!is.null(params$log_pairwise_bernoulli_logit_scale)) {
     param_names <- c(param_names, "log_pairwise_bernoulli_logit_scale")
   }
@@ -4236,9 +4239,13 @@ neural_resolve_tower_sufficiency <- function(value = NULL, low_rank_interaction_
   if (!is.list(value) || (length(value) && is.null(names(value)))) {
     stop("tower_sufficiency must be TRUE, FALSE, or list(enabled, weight).", call. = FALSE)
   }
-  unknown <- setdiff(names(value), c("enabled", "weight", "mode"))
+  unknown <- setdiff(names(value), c("enabled", "weight", "mode", "respondent_deviation"))
   if (length(unknown)) {
     stop("Unknown tower_sufficiency controls: ", paste(unknown, collapse = ", "), call. = FALSE)
+  }
+  deviation <- value$respondent_deviation %||% FALSE
+  if (!is.logical(deviation) || length(deviation) != 1L || is.na(deviation)) {
+    stop("tower_sufficiency$respondent_deviation must be TRUE or FALSE.", call. = FALSE)
   }
   if (!isTRUE(value$enabled %||% TRUE)) {
     return(list(enabled = FALSE, weight = 0))
@@ -4252,7 +4259,15 @@ neural_resolve_tower_sufficiency <- function(value = NULL, low_rank_interaction_
       stop("tower_sufficiency requires low_rank_interaction_rank > 0 (the respondent/candidate towers).",
            call. = FALSE)
     }
-    return(list(enabled = TRUE, weight = 0, mode = "tower_only"))
+    out <- list(enabled = TRUE, weight = 0, mode = "tower_only")
+    # respondent_deviation adds <B (r - r_ref), c> to the tower utility, where
+    # r_ref is the tower embedding of the study-average respondent (see
+    # neural_respondent_reference_context).
+    if (isTRUE(deviation)) out$respondent_deviation <- TRUE
+    return(out)
+  }
+  if (isTRUE(deviation)) {
+    stop("tower_sufficiency$respondent_deviation requires mode = 'tower_only'.", call. = FALSE)
   }
   weight <- suppressWarnings(as.numeric(value$weight %||% 1))
   if (length(weight) != 1L || !is.finite(weight) || weight <= 0) {
@@ -4285,9 +4300,10 @@ neural_combine_tower_term <- function(logits, term, params) {
 
 # Per-candidate tower utility g(r, c) = Delta(r, c) + c . W_to_cand (or the
 # distillation head): the tower-only prediction and the surrogate target.
+# With a respondent-deviation head it also carries <B (r - r_ref), c>.
 neural_tower_utility <- function(respondent_final, candidate_final, params,
                                  out_dim = NULL, dtype = NULL, model_info = NULL,
-                                 pairwise_obs = FALSE) {
+                                 pairwise_obs = FALSE, respondent_deviation = NULL) {
   neural_low_rank_interaction_logits(
     respondent_final = respondent_final,
     candidate_final = candidate_final,
@@ -4297,7 +4313,23 @@ neural_tower_utility <- function(respondent_final, candidate_final, params,
     model_info = model_info,
     pairwise_obs = pairwise_obs,
     surrogate = TRUE
-  ) + strenv$jnp$einsum("nm,mo->no", candidate_final, neural_tower_candidate_head(params))
+  ) + strenv$jnp$einsum("nm,mo->no", candidate_final, neural_tower_candidate_head(params)) +
+    neural_tower_deviation_utility(respondent_deviation, candidate_final, params)
+}
+
+# Respondent-deviation utility <B d, c> per output column, d = r - r_ref the
+# respondent's offset from the study-average respondent (zero for respondents
+# at the study means and in studies without covariates). B = W_to_cand_rdev
+# (D x D*out, zero init) is uncapped: unlike Delta(r, c), its output scales
+# with the deviation. Rows broadcast (one respondent against many candidates).
+neural_tower_deviation_utility <- function(respondent_deviation, candidate_final, params) {
+  if (is.null(params$W_to_cand_rdev) || is.null(respondent_deviation)) {
+    return(0)
+  }
+  dims <- ai(candidate_final$shape[[2]])
+  pref <- strenv$jnp$einsum("nm,mk->nk", respondent_deviation, params$W_to_cand_rdev)
+  pref <- strenv$jnp$reshape(pref, list(ai(pref$shape[[1]]), dims, -1L))
+  strenv$jnp$sum(strenv$jnp$expand_dims(candidate_final, axis = 2L) * pref, axis = 1L)
 }
 
 # Collect the row-weighted squared error between the tower surrogate and the
@@ -6115,7 +6147,7 @@ neural_muon_target_name_regex <- function() {
     "|W_factor_struct|W_level_struct",
     "|W_factor_fuse_(1|2)|W_covariate_fuse_(1|2)",
     "|W_covariate_value_(conditioner_1|conditioner_2|basis)",
-    "|M_cross_raw|W_rc_(r|c)",
+    "|M_cross_raw|W_rc_(r|c)|W_to_cand_rdev",
     ")$"
   )
 }
@@ -9048,6 +9080,83 @@ neural_readout_bundle_from_transformer <- function(transformer_out,
   )
 }
 
+# Context of the study-average respondent: the respondent's own context
+# sequence with every covariate value at its experiment's training mean (z = 0
+# under the name_dist_moe value basis) and the same observed mask, so the
+# reference differs from the respondent only through covariate values.
+# add_context_tokens appends the covariate tokens last and their mask does not
+# depend on the values, so only that trailing block is rebuilt; every other
+# context token, reused or not, is shared exactly. NULL when the model has no
+# covariate tokens or the caller supplied no covariates.
+neural_respondent_reference_context <- function(ctx_info,
+                                                model_info,
+                                                params,
+                                                resp_cov,
+                                                resp_cov_present = NULL,
+                                                resp_cov_order = NULL,
+                                                experiment_idx = NULL,
+                                                n_batch = 1L,
+                                                schema_dropout_masks = NULL) {
+  if (is.null(ctx_info$tokens) || is.null(resp_cov) ||
+      !identical(neural_covariate_value_encoding(model_info), "shared_projection") ||
+      is.null(params$E_covariate_fused_base)) {
+    return(NULL)
+  }
+  experiment_idx_use <- experiment_idx
+  if (is.null(experiment_idx_use) && !is.null(model_info$default_experiment_index) &&
+      !is.na(model_info$default_experiment_index)) {
+    experiment_idx_use <- strenv$jnp$array(as.integer(model_info$default_experiment_index))
+  }
+  if (!is.null(experiment_idx_use)) {
+    experiment_idx_use <- strenv$jnp$astype(strenv$jnp$atleast_1d(experiment_idx_use), strenv$jnp$int32)
+    if (ai(experiment_idx_use$shape[[1]]) == 1L && n_batch > 1L) {
+      experiment_idx_use <- experiment_idx_use * strenv$jnp$ones(list(n_batch), dtype = strenv$jnp$int32)
+    }
+  }
+  stats <- neural_resolve_covariate_distribution_jnp(
+    model_info = model_info,
+    experiment_idx = experiment_idx_use,
+    n_batch = n_batch,
+    kind = "stats"
+  )
+  if (is.null(stats)) {
+    return(NULL)
+  }
+  ref_values <- strenv$jnp$take(stats, ai(0L), axis = 2L)
+  present <- resp_cov_present %||% model_info$resp_cov_default_present
+  present_mat <- if (is.null(present)) {
+    strenv$jnp$ones(ref_values$shape, dtype = strenv$dtj)
+  } else {
+    neural_as_jnp_matrix(present, dtype = strenv$dtj) *
+      strenv$jnp$ones(list(n_batch, 1L), dtype = strenv$dtj)
+  }
+  # The reference pass leaves the value-router load-balancing penalty to the
+  # respondent's own pass.
+  aux_active <- strenv$moe_aux_active
+  strenv$moe_aux_active <- FALSE
+  on.exit(strenv$moe_aux_active <- aux_active, add = TRUE)
+  ref <- neural_build_covariate_fused_tokens(
+    model_info = model_info,
+    params = params,
+    resp_cov_mat = ref_values,
+    resp_cov_present_mat = present_mat,
+    resp_cov_order = resp_cov_order,
+    experiment_idx = experiment_idx_use,
+    n_batch = n_batch,
+    schema_dropout_masks = schema_dropout_masks
+  )
+  if (is.null(ref$tokens)) {
+    return(NULL)
+  }
+  width <- ai(ref$tokens$shape[[2]])
+  n_ctx <- ai(ctx_info$tokens$shape[[2]])
+  if (width > n_ctx) {
+    stop("Respondent reference: covariate block is wider than the context sequence.", call. = FALSE)
+  }
+  head_tokens <- strenv$jnp$take(ctx_info$tokens, strenv$jnp$arange(ai(n_ctx - width)), axis = 1L)
+  list(tokens = strenv$jnp$concatenate(list(head_tokens, ref$tokens), axis = 1L), mask = ctx_info$mask)
+}
+
 neural_encode_respondent_tower_prepared <- function(params,
                                                     model_info,
                                                     resp_party_idx,
@@ -9125,31 +9234,51 @@ neural_encode_respondent_tower_prepared <- function(params,
   )
   r_cls <- neural_build_respondent_cls_token(model_info, params, n_batch = n_batch)
   cls_mask <- strenv$jnp$ones(list(n_batch, 1L), dtype = strenv$dtj)
-  token_parts <- list(r_cls)
-  mask_parts <- list(cls_mask)
-  if (!is.null(ctx_info$tokens)) {
-    ctx_packed <- neural_pack_token_block(
-      tokens = ctx_info$tokens,
-      token_mask = ctx_info$mask
+  encode_context <- function(ctx) {
+    token_parts <- list(r_cls)
+    mask_parts <- list(cls_mask)
+    if (!is.null(ctx$tokens)) {
+      ctx_packed <- neural_pack_token_block(
+        tokens = ctx$tokens,
+        token_mask = ctx$mask
+      )
+      token_parts <- c(token_parts, list(ctx_packed$tokens))
+      mask_parts <- c(mask_parts, list(ctx_packed$mask))
+    }
+    tokens <- strenv$jnp$concatenate(token_parts, axis = 1L)
+    token_mask <- strenv$jnp$concatenate(mask_parts, axis = 1L)
+    transformer_out <- neural_run_transformer(
+      tokens,
+      transformer_model_info,
+      params,
+      token_mask = token_mask,
+      return_details = TRUE
     )
-    token_parts <- c(token_parts, list(ctx_packed$tokens))
-    mask_parts <- c(mask_parts, list(ctx_packed$mask))
+    neural_readout_bundle_from_transformer(
+      transformer_out,
+      token_mask = token_mask,
+      model_info = transformer_model_info,
+      params = params
+    )
   }
-  tokens <- strenv$jnp$concatenate(token_parts, axis = 1L)
-  token_mask <- strenv$jnp$concatenate(mask_parts, axis = 1L)
-  transformer_out <- neural_run_transformer(
-    tokens,
-    transformer_model_info,
-    params,
-    token_mask = token_mask,
-    return_details = TRUE
-  )
-  neural_readout_bundle_from_transformer(
-    transformer_out,
-    token_mask = token_mask,
-    model_info = transformer_model_info,
-    params = params
-  )
+  readout <- encode_context(ctx_info)
+  if (!is.null(params$W_to_cand_rdev)) {
+    ref_ctx <- neural_respondent_reference_context(
+      ctx_info = ctx_info,
+      model_info = model_info,
+      params = params,
+      resp_cov = resp_cov,
+      resp_cov_present = resp_cov_present,
+      resp_cov_order = resp_cov_order,
+      experiment_idx = experiment_idx,
+      n_batch = n_batch,
+      schema_dropout_masks = schema_dropout_masks
+    )
+    if (!is.null(ref_ctx)) {
+      readout$deviation <- readout$final - encode_context(ref_ctx)$final
+    }
+  }
+  readout
 }
 
 neural_encode_candidate_profile_tower_hard <- function(params,
@@ -9433,7 +9562,7 @@ neural_low_rank_pair_delta_prepared <- function(params,
     # candidate-only main effect, so (r, c) alone reproduce u_L - u_R.
     return(left_logits - right_logits + strenv$jnp$einsum(
       "nm,mo->no", cand_left_final - cand_right_final, neural_tower_candidate_head(params)
-    ))
+    ) + neural_tower_deviation_utility(resp_readout$deviation, cand_left_final - cand_right_final, params))
   }
   left_logits - right_logits
 }
@@ -9500,7 +9629,8 @@ neural_low_rank_single_utility_prepared <- function(params,
   out_dim_use <- out_dim %||% ai(params$W_rc_out$shape[[2]])
   if (neural_tower_only(params)) {
     return(neural_tower_utility(resp_readout$final, cand_readout$final, params,
-                                out_dim = out_dim_use, dtype = dtype))
+                                out_dim = out_dim_use, dtype = dtype,
+                                respondent_deviation = resp_readout$deviation))
   }
   neural_low_rank_interaction_logits(
     respondent_final = resp_readout$final,
@@ -11036,7 +11166,8 @@ neural_candidate_utility_soft <- function(pi_vec, party_idx,
         resp_readout$final, cand_readout$final, params,
         out_dim = ai(params$W_out$shape[[2]]),
         model_info = model_info,
-        pairwise_obs = utility_pairwise_obs
+        pairwise_obs = utility_pairwise_obs,
+        respondent_deviation = resp_readout$deviation
       )
     } else {
       utility + neural_low_rank_interaction_logits(
@@ -11125,7 +11256,8 @@ neural_predict_pair_soft <- function(pi_left, pi_right,
       if (neural_tower_only(params)) {
         return(neural_tower_utility(
           resp_readout$final, readout$final, params, out_dim = out_dim, dtype = dtype,
-          model_info = model_info, pairwise_obs = TRUE
+          model_info = model_info, pairwise_obs = TRUE,
+          respondent_deviation = resp_readout$deviation
         ))
       }
       neural_low_rank_interaction_logits(
@@ -16171,6 +16303,7 @@ generate_ModelOutcome_neural <- function(){
     alpha_rc <- NULL
     W_ts_cand <- NULL
     W_to_cand <- NULL
+    W_to_cand_rdev <- NULL
     W_rc_r <- NULL
     W_rc_c <- NULL
     W_rc_out <- NULL
@@ -16241,6 +16374,23 @@ generate_ModelOutcome_neural <- function(){
           is_output_layer = TRUE
         )
         if (identical(ts_name, "W_to_cand")) W_to_cand <- ts_head else W_ts_cand <- ts_head
+        if (isTRUE(tower_sufficiency$respondent_deviation)) {
+          # Respondent-deviation head B (neural_tower_deviation_utility). Zero
+          # init: the model starts as the plain tower-only model.
+          rdev_shape <- reticulate::tuple(ModelDims, ai(ModelDims * output_dim))
+          W_to_cand_rdev <- p2d(
+            name = "W_to_cand_rdev",
+            sample_fxn = function() {
+              strenv$numpyro$sample(
+                "W_to_cand_rdev",
+                strenv$numpyro$distributions$Normal(0., rc_out_sd),
+                sample_shape = rdev_shape
+              )
+            },
+            init_fxn = function() strenv$jnp$zeros(rdev_shape, dtype = ddtype_),
+            is_output_layer = TRUE
+          )
+        }
       }
     }
 
@@ -16435,6 +16585,7 @@ generate_ModelOutcome_neural <- function(){
       params_view$W_rc_out <- W_rc_out
       if (!is.null(W_ts_cand)) params_view$W_ts_cand <- W_ts_cand
       if (!is.null(W_to_cand)) params_view$W_to_cand <- W_to_cand
+      if (!is.null(W_to_cand_rdev)) params_view$W_to_cand_rdev <- W_to_cand_rdev
     }
     if (!is.null(log_pairwise_bernoulli_logit_scale)) {
       params_view$log_pairwise_bernoulli_logit_scale <- log_pairwise_bernoulli_logit_scale
@@ -19459,7 +19610,7 @@ generate_ModelOutcome_neural <- function(){
         "sigma",
         "W_cross_out",
         "M_cross", "M_cross_raw", "tau_cross",
-        "alpha_rc", "W_rc_out", "W_ts_cand", "W_to_cand",
+        "alpha_rc", "W_rc_out", "W_ts_cand", "W_to_cand", "W_to_cand_rdev",
         "log_pairwise_bernoulli_logit_scale",
         "log_calibration_scale"
       )
@@ -19618,6 +19769,7 @@ generate_ModelOutcome_neural <- function(){
     maybe_site("W_rc_out")
     maybe_site("W_ts_cand")
     maybe_site("W_to_cand")
+    maybe_site("W_to_cand_rdev")
     maybe_site("log_pairwise_bernoulli_logit_scale")
     if (!is.null(params_out$log_pairwise_bernoulli_logit_scale)) {
       params_out$pairwise_bernoulli_logit_scale <- strenv$jnp$exp(
@@ -23752,6 +23904,7 @@ generate_ModelOutcome_neural <- function(){
   maybe_site("W_rc_out")
   maybe_site("W_ts_cand")
   maybe_site("W_to_cand")
+  maybe_site("W_to_cand_rdev")
   maybe_site("log_pairwise_bernoulli_logit_scale")
   maybe_site("log_calibration_scale")
   if (!is.null(ParamsMean$log_calibration_scale)) {
@@ -24740,6 +24893,7 @@ generate_ModelOutcome_neural <- function(){
   if (uncertainty_scope == "output") {
     keep <- param_names %in% c(
       "W_out", "W_add_out", "b_out", "sigma", "W_cross_out", "alpha_rc", "W_rc_out", "W_ts_cand", "W_to_cand",
+      "W_to_cand_rdev",
       "log_pairwise_bernoulli_logit_scale", "log_calibration_scale",
       "ordinal_threshold_raw", "ordinal_thresholds"
     )

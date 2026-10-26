@@ -173,6 +173,10 @@ neural_svi_tokens_per_observation <- function(model_info, parameter_names, pairw
     # One respondent tower and one/two candidate towers, with shared weights.
     joint <- joint + 1 + context + 1 + left + ifelse(pairwise, 1 + right, 0)
   }
+  if (has("W_to_cand_rdev")) {
+    # The study-average respondent reference: a second respondent tower.
+    joint <- joint + 1 + context
+  }
   as.double(joint)
 }
 

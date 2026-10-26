@@ -130,3 +130,105 @@ test_that("tower-only soft policy paths reproduce the hard tower prediction", {
   )
   expect_gt(max(abs(as_r(grad))), 0)
 })
+
+test_that("respondent deviation resolves only for tower-only models", {
+  resolve <- strategize:::neural_resolve_tower_sufficiency
+  expect_identical(
+    resolve(list(mode = "tower_only", respondent_deviation = TRUE), 16L),
+    list(enabled = TRUE, weight = 0, mode = "tower_only", respondent_deviation = TRUE)
+  )
+  expect_identical(resolve(list(mode = "tower_only", respondent_deviation = FALSE), 16L),
+                   list(enabled = TRUE, weight = 0, mode = "tower_only"))
+  expect_error(resolve(list(respondent_deviation = TRUE), 16L), "requires mode = 'tower_only'")
+  expect_error(resolve(list(mode = "tower_only", respondent_deviation = NA), 16L), "TRUE or FALSE")
+})
+
+test_that("deviation utility reads <B d, c> per output column and broadcasts respondents", {
+  skip_on_cran()
+  skip_if_no_jax()
+  strategize:::initialize_jax()
+  env <- strategize:::strenv
+  jnp <- env$jnp
+  as_r <- function(x) reticulate::py_to_r(env$np$asarray(x))
+  set.seed(3)
+  d <- 5L; out <- 2L
+  B <- matrix(rnorm(d * d * out), d, d * out)
+  dev <- matrix(rnorm(d), 1L, d)
+  cand <- matrix(rnorm(3L * d), 3L, d)
+  f <- strategize:::neural_tower_deviation_utility
+  expect_identical(f(NULL, jnp$array(cand), list(W_to_cand_rdev = jnp$array(B))), 0)
+  expect_identical(f(jnp$array(dev), jnp$array(cand), list()), 0)
+  got <- as_r(f(jnp$array(dev, dtype = jnp$float32), jnp$array(cand, dtype = jnp$float32),
+                list(W_to_cand_rdev = jnp$array(B, dtype = jnp$float32))))
+  # Column o of the preference matrix sits at entries (k - 1) * out + o (row-major reshape).
+  want <- sapply(seq_len(out), function(o) cand %*% t(dev %*% B[, (seq_len(d) - 1L) * out + o]))
+  expect_equal(unname(got), unname(want), tolerance = 1e-5)
+})
+
+test_that("respondent deviation vanishes at the study means and enters every tower utility path", {
+  skip_on_cran()
+  skip_if_no_jax()
+  withr::local_envvar(c(STRATEGIZE_NEURAL_SKIP_EVAL = "1"))
+  set.seed(11)
+  n_pairs <- 32L
+  W <- data.frame(
+    feature = sample(c("A", "B", "C"), 2L * n_pairs, replace = TRUE),
+    other = sample(c("x", "y"), 2L * n_pairs, replace = TRUE)
+  )
+  age <- rnorm(n_pairs); female <- rbinom(n_pairs, 1L, 0.4)
+  X <- cbind(age = rep(age, each = 2L), female = rep(female, each = 2L))
+  left_wins <- as.integer((W$feature[c(TRUE, FALSE)] == "A") == (female == 1L))
+  Y <- as.numeric(rbind(left_wins, 1L - left_wins))
+  names_list <- strategize:::cs2step_build_names_list(W)
+  W_idx <- strategize:::cs2step_encode_W_indices(W, names_list = names_list, unknown = "error")
+  factor_levels <- vapply(names_list, function(x) length(x[[1L]]), integer(1))
+  fit <- suppressWarnings(strategize:::cs2step_eval_outcome_model_neural(
+    Y = Y, W_idx = W_idx, names_list = names_list, factor_levels = factor_levels,
+    diff = TRUE, pair_id = rep(seq_len(n_pairs), each = 2L), profile_order = rep(1:2, n_pairs), X = X,
+    neural_mcmc_control = list(
+      ModelDims = 8L, ModelDepth = 1L, subsample_method = "batch_vi",
+      uncertainty_scope = "none", transformer_ffn = "swiglu",
+      low_rank_interaction_rank = 2L,
+      tower_sufficiency = list(mode = "tower_only", respondent_deviation = TRUE),
+      additive_utility = "off", svi_steps = 8L, batch_size = 8L, early_stopping = FALSE,
+      eval_enabled = FALSE, gradient_diagnostics = FALSE
+    )
+  ))
+  info <- fit$neural_model_info
+  env <- strategize:::strenv
+  jnp <- env$jnp
+  as_r <- function(x) reticulate::py_to_r(env$np$asarray(x))
+  out_dim <- ncol(as_r(info$params$W_out))
+  expect_identical(dim(as_r(info$params$W_to_cand_rdev)), c(8L, 8L * out_dim))
+  set.seed(5)
+  info$params$W_to_cand_rdev <- jnp$array(matrix(rnorm(8L * 8L * out_dim), 8L, 8L * out_dim), dtype = env$dtj)
+  zero_params <- info$params
+  zero_params$W_to_cand_rdev <- jnp$zeros_like(info$params$W_to_cand_rdev)
+  resp_party <- strategize:::neural_model_resp_party_missing_index(info)
+  party <- strategize:::neural_model_party_missing_index(info)
+  means <- as_r(strategize:::neural_resolve_covariate_distribution_jnp(info, NULL, 1L, "stats"))[1L, , 1L]
+  at_mean <- matrix(means, 1L)
+  off_mean <- matrix(means + c(1.5, 1), 1L)
+  deviation <- function(cov) as_r(strategize:::neural_encode_respondent_tower_prepared(
+    params = info$params, model_info = info, resp_party_idx = resp_party,
+    resp_cov = jnp$array(cov, dtype = env$dtj)
+  )$deviation)
+  expect_lt(max(abs(deviation(at_mean))), 1e-6)
+  expect_gt(max(abs(deviation(off_mean))), 1e-4)
+
+  pair <- function(cov, params) as_r(strategize:::neural_predict_pair_core_prepared(
+    params = params, model_info = info,
+    Xl = matrix(c(0L, 0L), 1L), Xr = matrix(c(2L, 1L), 1L),
+    pl = party, pr = party, resp_p = resp_party, resp_c = cov, return_logits = TRUE
+  ))
+  # The term vanishes at the means and moves the pair logit away from them.
+  expect_equal(pair(at_mean, info$params), pair(at_mean, zero_params), tolerance = 1e-6)
+  expect_gt(max(abs(pair(off_mean, info$params) - pair(off_mean, zero_params))), 1e-4)
+  # Soft relaxation at one-hot policies reproduces the hard pair path, deviation included.
+  soft <- as_r(strategize:::neural_predict_pair_soft(
+    jnp$array(c(1, 0, 1), dtype = env$dtj), jnp$array(c(0, 0, 0), dtype = env$dtj),
+    party, party, resp_party, info, resp_cov_vec = jnp$array(off_mean, dtype = env$dtj),
+    return_logits = TRUE
+  ))
+  expect_equal(as.numeric(soft), as.numeric(pair(off_mean, info$params)), tolerance = 1e-5)
+})

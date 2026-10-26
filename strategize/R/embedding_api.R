@@ -221,12 +221,15 @@ cs2step_neural_extract_respondent_readouts_prepared <- function(params,
     matchup_idx = matchup_idx,
     context_present = context_present
   )
-  list(
+  out <- list(
     respondent_cls = readout$cls,
     respondent_pool = readout$pool,
     respondent_mean = readout$mean,
     respondent_final = readout$final
   )
+  # Offset from the study-average respondent (respondent-deviation models).
+  if (!is.null(readout$deviation)) out$respondent_deviation <- readout$deviation
+  out
 }
 
 cs2step_neural_extract_candidate_readouts_prepared <- function(params,
@@ -594,7 +597,8 @@ cs2step_neural_extract_prepared <- function(params,
     if (neural_has_tower_sufficiency(params)) {
       tower_utility <- function(c) strenv$jnp$take(neural_tower_utility(
         respondent$respondent_final, c, params, model_info = model_info,
-        pairwise_obs = isTRUE(prep$pairwise)
+        pairwise_obs = isTRUE(prep$pairwise),
+        respondent_deviation = respondent$respondent_deviation
       ), 0L, axis = 1L)
       if (isTRUE(prep$pairwise)) {
         out$tower_utility_left <- tower_utility(candidate$candidate_left_final)

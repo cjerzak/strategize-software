@@ -1,3 +1,25 @@
+# Development: October 25, 2026 opt-in respondent-deviation tower utility
+
+- `tower_sufficiency = list(mode = "tower_only", respondent_deviation = TRUE)`
+  adds an uncapped term to the tower utility,
+  g(r, c) = Delta(r, c) + c . W_to_cand + <B (r - r_ref), c>.
+  - r_ref is the respondent tower's embedding of the study-average respondent:
+    the same sequence with every covariate value at its experiment's training
+    mean. Only the trailing covariate block is rebuilt, so the offset is
+    exactly zero at the means and in studies without covariates.
+  - B = `W_to_cand_rdev` (D x D*out) starts at zero, so the model starts as
+    the plain tower-only model. It is a Muon matrix with weight decay.
+  - Why: in tower-only fits r reaches the logit only through Delta(r, c),
+    which is bounded by alpha_rc / sqrt(2) (about 0.03 logits), and within a
+    study r varies by about 0.2% of its energy around the study mean. Bilinear
+    readouts of the uncentered r (the Oct 21 dot-utility arm) learned
+    study-level rescaling of the main effects and ignored that variation.
+  - Every tower-utility path carries the term: training, the hard pair and
+    single paths, both soft policy paths, and `extract_embeddings`, which
+    also returns `respondent_deviation`. New tests check zero offset at the
+    means, the term's arithmetic, and soft/hard parity with the term live.
+  - Cost: one more respondent-tower pass per update.
+
 # Development: October 21, 2026 tower-only policy utility, GPU launch fixes, and a faster tower-only step
 
 - Soft policy paths now score tower-only models with the tower utility
