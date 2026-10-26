@@ -60,7 +60,8 @@ test_that("tower term leaves the logit but feeds the stop-gradient surrogate", {
 
 test_that("tower-only mode resolves and routes utility through the towers", {
   resolve <- strategize:::neural_resolve_tower_sufficiency
-  expect_identical(resolve(list(mode = "tower_only"), 16L), list(enabled = TRUE, weight = 0, mode = "tower_only"))
+  expect_identical(resolve(list(mode = "tower_only"), 16L),
+                   list(enabled = TRUE, weight = 0, mode = "tower_only", respondent_deviation = TRUE))
   expect_error(resolve(list(mode = "tower_only"), 0L), "low_rank_interaction_rank > 0")
   expect_error(resolve(list(mode = "joint"), 16L), "'distill' or 'tower_only'")
   combine <- strategize:::neural_combine_tower_term
@@ -131,7 +132,7 @@ test_that("tower-only soft policy paths reproduce the hard tower prediction", {
   expect_gt(max(abs(as_r(grad))), 0)
 })
 
-test_that("respondent deviation resolves only for tower-only models", {
+test_that("respondent deviation is on by default for tower-only models only", {
   resolve <- strategize:::neural_resolve_tower_sufficiency
   expect_identical(
     resolve(list(mode = "tower_only", respondent_deviation = TRUE), 16L),
@@ -139,6 +140,8 @@ test_that("respondent deviation resolves only for tower-only models", {
   )
   expect_identical(resolve(list(mode = "tower_only", respondent_deviation = FALSE), 16L),
                    list(enabled = TRUE, weight = 0, mode = "tower_only"))
+  expect_null(resolve(list(weight = 1), 16L)$respondent_deviation)
+  expect_null(resolve(FALSE, 16L)$respondent_deviation)
   expect_error(resolve(list(respondent_deviation = TRUE), 16L), "requires mode = 'tower_only'")
   expect_error(resolve(list(mode = "tower_only", respondent_deviation = NA), 16L), "TRUE or FALSE")
 })
@@ -189,7 +192,7 @@ test_that("respondent deviation vanishes at the study means and enters every tow
       ModelDims = 8L, ModelDepth = 1L, subsample_method = "batch_vi",
       uncertainty_scope = "none", transformer_ffn = "swiglu",
       low_rank_interaction_rank = 2L,
-      tower_sufficiency = list(mode = "tower_only", respondent_deviation = TRUE),
+      tower_sufficiency = list(mode = "tower_only"),
       additive_utility = "off", svi_steps = 8L, batch_size = 8L, early_stopping = FALSE,
       eval_enabled = FALSE, gradient_diagnostics = FALSE
     )

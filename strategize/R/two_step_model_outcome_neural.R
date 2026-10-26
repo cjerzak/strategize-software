@@ -4243,8 +4243,8 @@ neural_resolve_tower_sufficiency <- function(value = NULL, low_rank_interaction_
   if (length(unknown)) {
     stop("Unknown tower_sufficiency controls: ", paste(unknown, collapse = ", "), call. = FALSE)
   }
-  deviation <- value$respondent_deviation %||% FALSE
-  if (!is.logical(deviation) || length(deviation) != 1L || is.na(deviation)) {
+  deviation <- value$respondent_deviation
+  if (!is.null(deviation) && (!is.logical(deviation) || length(deviation) != 1L || is.na(deviation))) {
     stop("tower_sufficiency$respondent_deviation must be TRUE or FALSE.", call. = FALSE)
   }
   if (!isTRUE(value$enabled %||% TRUE)) {
@@ -4260,10 +4260,11 @@ neural_resolve_tower_sufficiency <- function(value = NULL, low_rank_interaction_
            call. = FALSE)
     }
     out <- list(enabled = TRUE, weight = 0, mode = "tower_only")
-    # respondent_deviation adds <B (r - r_ref), c> to the tower utility, where
-    # r_ref is the tower embedding of the study-average respondent (see
-    # neural_respondent_reference_context).
-    if (isTRUE(deviation)) out$respondent_deviation <- TRUE
+    # respondent_deviation (default TRUE) adds <B (r - r_ref), c> to the tower
+    # utility, where r_ref is the tower embedding of the study-average
+    # respondent (see neural_respondent_reference_context). FALSE keeps the
+    # plain tower utility, e.g. to resume a checkpoint fit without B.
+    if (!isFALSE(deviation)) out$respondent_deviation <- TRUE
     return(out)
   }
   if (isTRUE(deviation)) {

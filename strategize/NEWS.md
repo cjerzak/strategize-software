@@ -1,8 +1,12 @@
-# Development: October 25, 2026 opt-in respondent-deviation tower utility
+# Development: October 26, 2026 respondent-deviation tower utility, on by default
 
-- `tower_sufficiency = list(mode = "tower_only", respondent_deviation = TRUE)`
-  adds an uncapped term to the tower utility,
+- Tower-only models (`tower_sufficiency = list(mode = "tower_only")`) now add
+  an uncapped term to the tower utility,
   g(r, c) = Delta(r, c) + c . W_to_cand + <B (r - r_ref), c>.
+  `respondent_deviation = FALSE` turns it off. Turn it off to resume a
+  tower-only checkpoint saved without B, whose parameter tree lacks
+  `W_to_cand_rdev`. Saved bundles predict as before: the term is read only
+  when the bundle holds `W_to_cand_rdev`.
   - r_ref is the respondent tower's embedding of the study-average respondent:
     the same sequence with every covariate value at its experiment's training
     mean. Only the trailing covariate block is rebuilt, so the offset is
@@ -19,6 +23,15 @@
     also returns `respondent_deviation`. New tests check zero offset at the
     means, the term's arithmetic, and soft/hard parity with the term live.
   - Cost: one more respondent-tower pass per update.
+  - Evidence (FM v2r4b, two epochs, one seed; preference.fm arm harness).
+    - Held-out respondents of the 53 covariate studies: log loss -0.0060
+      [-0.0098, -0.0029] vs the same fit without the term, 37 of 53 studies
+      better.
+    - Covariate-permutation gain went from about 0 to 0.0105 nats per pair,
+      matching a covariate x attribute ridge bound of 0.0107.
+    - Studies without covariates: -0.0014 [-0.0042, +0.0004]. The 8 unseen
+      studies: neutral (log loss +0.0026, within seed noise).
+    - At 1/6 of the budget the term barely opens: -0.0008 [-0.0019, +0.0002].
 
 # Development: October 21, 2026 tower-only policy utility, GPU launch fixes, and a faster tower-only step
 
