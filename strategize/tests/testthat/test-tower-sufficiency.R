@@ -168,6 +168,31 @@ test_that("deviation utility reads <B d, c> per output column and broadcasts res
   expect_equal(unname(got), unname(want), tolerance = 1e-5)
 })
 
+test_that("the reference respondent's categorical value text averages the present category texts", {
+  skip_on_cran()
+  skip_if_no_jax()
+  strategize:::initialize_jax()
+  env <- strategize:::strenv
+  jnp <- env$jnp
+  as_r <- function(x) reticulate::py_to_r(env$np$asarray(x))
+  set.seed(4)
+  n_cov <- 3L; n_codes <- 4L; d <- 5L
+  # Code 0 is never a category; covariate 1 has three categories, covariate 2 two, covariate 3
+  # (numeric) none. Absent rows are zero, as in the normalized value-text table.
+  present <- matrix(c(0, 1, 1, 1,
+                      0, 1, 1, 0,
+                      0, 0, 0, 0), n_cov, n_codes, byrow = TRUE)
+  text <- array(rnorm(n_cov * n_codes * d), c(n_cov, n_codes, d))
+  for (i in seq_len(n_cov)) text[i, present[i, ] == 0, ] <- 0
+  flat <- do.call(rbind, lapply(seq_len(n_cov), function(i) text[i, , ]))  # codes innermost
+  got <- strategize:::neural_covariate_reference_value_text(
+    jnp$array(flat, dtype = jnp$float32), jnp$array(present, dtype = jnp$float32), n_cov, n_codes
+  )
+  want <- rbind(colMeans(text[1, 2:4, ]), colMeans(text[2, 2:3, ]), rep(0, d))
+  expect_equal(unname(as_r(got$text)), want, tolerance = 1e-5)
+  expect_identical(as.logical(as_r(got$present)), c(TRUE, TRUE, FALSE))
+})
+
 test_that("respondent deviation vanishes at the study means and enters every tower utility path", {
   skip_on_cran()
   skip_if_no_jax()

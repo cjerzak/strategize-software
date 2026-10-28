@@ -7704,7 +7704,8 @@ neural_build_covariate_fused_tokens <- function(model_info,
                                                 resp_cov_order = NULL,
                                                 experiment_idx = NULL,
                                                 n_batch = 1L,
-                                                schema_dropout_masks = NULL) {
+                                                schema_dropout_masks = NULL,
+                                                reference_value_text = FALSE) {
   n_covariates <- length(model_info$covariate_names %||% character(0))
   max_tokens <- neural_max_covariate_token_slots(model_info = model_info)
   if (n_covariates < 1L || max_tokens < 1L) {
@@ -7926,12 +7927,23 @@ neural_build_covariate_fused_tokens <- function(model_info,
           flat_text,
           model_info$text_embedding_normalizer
         )
-        gathered_text <- strenv$jnp$take(flat_text, flat_idx, axis = 0L)
-        flat_present <- strenv$jnp$reshape(
-          value_text_present_lookup,
-          list(ai(n_covariates * n_value_codes))
-        )
-        gathered_text_present <- strenv$jnp$take(flat_present, flat_idx, axis = 0L) > 0
+        if (isTRUE(reference_value_text)) {
+          # The reference respondent's covariate values are training means; for a
+          # categorical covariate the mean code rounds to one arbitrary category,
+          # so the reference takes the average of its category texts instead.
+          reference_text <- neural_covariate_reference_value_text(
+            flat_text, value_text_present_lookup, n_covariates, n_value_codes
+          )
+          gathered_text <- strenv$jnp$take(reference_text$text, idx_safe, axis = 0L)
+          gathered_text_present <- strenv$jnp$take(reference_text$present, idx_safe, axis = 0L)
+        } else {
+          gathered_text <- strenv$jnp$take(flat_text, flat_idx, axis = 0L)
+          flat_present <- strenv$jnp$reshape(
+            value_text_present_lookup,
+            list(ai(n_covariates * n_value_codes))
+          )
+          gathered_text_present <- strenv$jnp$take(flat_present, flat_idx, axis = 0L) > 0
+        }
         value_text_tok <- strenv$jnp$einsum(
           "nsd,dm->nsm",
           gathered_text,
@@ -9081,9 +9093,24 @@ neural_readout_bundle_from_transformer <- function(transformer_out,
   )
 }
 
+# Each covariate's average category text: the mean of its present rows in the
+# normalized value-text table (n_covariates * n_value_codes rows, codes
+# innermost), used as the study-average respondent's value text for categorical
+# covariates. Absent codes carry no weight; a covariate without value text keeps
+# present = FALSE, so its numeric value token is used as before.
+neural_covariate_reference_value_text <- function(flat_text, present_lookup, n_covariates, n_value_codes) {
+  text <- strenv$jnp$reshape(flat_text, list(ai(n_covariates), ai(n_value_codes), ai(flat_text$shape[[2]])))
+  present <- strenv$jnp$astype(present_lookup > 0, strenv$dtj)
+  count <- strenv$jnp$sum(present, axis = 1L)
+  total <- strenv$jnp$sum(text * strenv$jnp$expand_dims(present, axis = 2L), axis = 1L)
+  denom <- strenv$jnp$maximum(count, strenv$jnp$array(1, dtype = strenv$dtj))
+  list(text = total / strenv$jnp$expand_dims(denom, axis = 1L), present = count > 0)
+}
+
 # Context of the study-average respondent: the respondent's own context
 # sequence with every covariate value at its experiment's training mean (z = 0
-# under the name_dist_moe value basis) and the same observed mask, so the
+# under the name_dist_moe value basis; categorical covariates with value text
+# take their average category text) and the same observed mask, so the
 # reference differs from the respondent only through covariate values.
 # add_context_tokens appends the covariate tokens last and their mask does not
 # depend on the values, so only that trailing block is rebuilt; every other
@@ -9144,7 +9171,8 @@ neural_respondent_reference_context <- function(ctx_info,
     resp_cov_order = resp_cov_order,
     experiment_idx = experiment_idx_use,
     n_batch = n_batch,
-    schema_dropout_masks = schema_dropout_masks
+    schema_dropout_masks = schema_dropout_masks,
+    reference_value_text = TRUE
   )
   if (is.null(ref$tokens)) {
     return(NULL)
