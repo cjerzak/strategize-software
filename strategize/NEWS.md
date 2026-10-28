@@ -1,3 +1,21 @@
+# Development: October 28, 2026 categorical covariates in the reference respondent
+
+- The respondent-deviation reference r_ref sets every covariate to its
+  experiment's training mean. For a categorical covariate the mean code
+  rounded to one arbitrary category, so r_ref described a respondent of that
+  category and the term measured deviation from it. The reference now takes
+  the average of the covariate's category value texts. Covariates without
+  value texts (numeric covariates) are unchanged, and so are models without
+  categorical covariates.
+  - Evidence (FM v2r4b, two epochs, one seed, cjerzak-rog vs pop-os), with
+    preference.fm collapsing one-hot dummy groups into categorical
+    covariates: held-out respondents of the 53 covariate studies -0.0039
+    [-0.0091, -0.0004] log loss vs the same recipe on dummy covariates;
+    no-covariate studies +0.0007 [-0.0006, +0.0023]; covariate-permutation
+    gain 0.016 vs 0.010 nats per pair. The gain comes from party,
+    ideology and state covariates (c0063 tariffs Germany -0.083, c0087
+    booster uptake -0.059, c0063 tariffs UK -0.017).
+
 # Development: October 26, 2026 respondent-deviation tower utility, on by default
 
 - Tower-only models (`tower_sufficiency = list(mode = "tower_only")`) now add
