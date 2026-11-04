@@ -3010,7 +3010,8 @@ neural_make_prepared_prediction_model_info <- function(model_depth,
                                                        attention_fallback_reason = NULL,
                                                        jit_cache_key = NULL,
                                                        transformer_attention = NULL,
-                                                       transformer_loop = NULL) {
+                                                       transformer_loop = NULL,
+                                                       schema_encoding_version = 1L) {
   factor_tokenization <- neural_factor_tokenization(mode = factor_tokenization)
   factor_schema_supplied <- neural_factor_schema_supplied(
     factor_name_text = factor_name_text,
@@ -3071,6 +3072,7 @@ neural_make_prepared_prediction_model_info <- function(model_depth,
   info$covariate_value_text <- covariate_value_text
   info$covariate_value_text_present <- covariate_value_text_present
   info$covariate_value_type <- covariate_value_type
+  info$schema_encoding_version <- neural_schema_encoding_version(schema_encoding_version)
   info$low_rank_interaction_rank <- neural_resolve_low_rank_interaction_rank(
     low_rank_interaction_rank
   )
@@ -3314,7 +3316,8 @@ neural_make_runtime_token_model_info <- function(model_dims,
                                                  text_embedding_normalizer = NULL,
                                                  struct_feature_encoding = NULL,
                                                  level_text_encoding = NULL,
-                                                 level_aux_text = NULL) {
+                                                 level_aux_text = NULL,
+                                                 schema_encoding_version = 1L) {
   text_matrix <- function(x) neural_as_jnp_matrix(x, dtype = strenv$dtj)
   text_matrix_list <- function(x) {
     if (is.null(x)) {
@@ -3405,6 +3408,7 @@ neural_make_runtime_token_model_info <- function(model_dims,
     covariate_value_text = neural_as_jnp_array(covariate_value_text, dtype = strenv$dtj),
     covariate_value_text_present = neural_as_jnp_matrix(covariate_value_text_present, dtype = strenv$dtj),
     covariate_value_type = neural_as_jnp_vector(covariate_value_type, dtype = strenv$jnp$int32),
+    schema_encoding_version = neural_schema_encoding_version(schema_encoding_version),
     max_covariate_tokens = if (is.null(max_covariate_tokens)) {
       NULL
     } else {
@@ -4854,7 +4858,11 @@ neural_default_covariate_value_metadata_row <- function() {
   out
 }
 
-neural_covariate_distribution_summary <- function(x_col, present_col = NULL) {
+neural_covariate_distribution_summary <- function(x_col, present_col = NULL,
+                                                    covariate_value_type = 0L,
+                                                    schema_encoding_version = 1L) {
+  version <- neural_schema_encoding_version(schema_encoding_version)
+  type <- neural_covariate_value_types(covariate_value_type, 1L)
   default_stats <- neural_default_covariate_value_stats_row()
   default_meta <- neural_default_covariate_value_metadata_row()
   x_num <- suppressWarnings(as.numeric(x_col))
@@ -4870,6 +4878,17 @@ neural_covariate_distribution_summary <- function(x_col, present_col = NULL) {
   }
 
   x_use <- x_num[present_idx]
+  if (version >= 2L && type == 1L) {
+    # Nominal codes are lookup addresses, not measurements. Keep sample size,
+    # missingness and cardinality, but no moments, quantiles or integer-ness.
+    unique_count <- length(unique(x_use))
+    default_meta[c("n_present_log", "missing_rate", "unique_count_log",
+                   "unique_ratio", "binary_like")] <- c(
+      log1p(n_present), 1 - n_present / max(n_total, 1L), log1p(unique_count),
+      unique_count / n_present, as.numeric(unique_count <= 2L)
+    )
+    return(list(stats = default_stats, metadata = default_meta))
+  }
   mean_raw <- mean(x_use)
   scale_raw <- if (n_present > 1L) stats::sd(x_use) else 0
   safe_scale <- if (is.finite(scale_raw) && scale_raw >= 1e-6) scale_raw else 1
@@ -4939,9 +4958,13 @@ neural_build_covariate_distribution_profiles <- function(X_mat,
                                                          X_present_mat = NULL,
                                                          experiment_index = NULL,
                                                          covariate_names = NULL,
-                                                         default_experiment_index = NULL) {
+                                                         default_experiment_index = NULL,
+                                                         covariate_value_type = NULL,
+                                                         schema_encoding_version = 1L) {
   covariate_names <- as.character(covariate_names %||% colnames(X_mat) %||% character(0))
   n_covariates <- length(covariate_names)
+  schema_encoding_version <- neural_schema_encoding_version(schema_encoding_version)
+  covariate_value_type <- neural_covariate_value_types(covariate_value_type, n_covariates)
   default_stats_row <- neural_default_covariate_value_stats_row()
   default_meta_row <- neural_default_covariate_value_metadata_row()
   if (n_covariates < 1L) {
@@ -4982,7 +5005,9 @@ neural_build_covariate_distribution_profiles <- function(X_mat,
     for (j in seq_len(n_covariates)) {
       summary_j <- neural_covariate_distribution_summary(
         x_col = X_use[row_idx, j],
-        present_col = X_present_use[row_idx, j]
+        present_col = X_present_use[row_idx, j],
+        covariate_value_type = covariate_value_type[[j]],
+        schema_encoding_version = schema_encoding_version
       )
       stats_mat[j, ] <- summary_j$stats
       meta_mat[j, ] <- summary_j$metadata
@@ -5356,6 +5381,9 @@ neural_resolve_token_runtime_config <- function(neural_token_info = NULL,
       mcmc_control$text_embedding_normalizer %||%
       NULL
   )
+  resolved$schema_encoding_version <- neural_training_schema_encoding_version(
+    resolved, mcmc_control
+  )
   resolved$struct_feature_encoding <- neural_resolve_struct_feature_encoding(
     resolved$struct_feature_encoding %||%
       mcmc_control$struct_feature_encoding %||%
@@ -5421,6 +5449,7 @@ neural_model_jit_cache_key <- function(model_info) {
     tryCatch(as.character(model_info$n_heads), error = function(e) "na"),
     tryCatch(as.character(model_info$head_dim), error = function(e) "na"),
     neural_transformer_residual_mode(model_info),
+    as.character(neural_schema_encoding_version(model_info$schema_encoding_version)),
     digest_field(model_info$transformer_attention),
     digest_field(model_info$transformer_loop),
     neural_attention_backend(model_info),
@@ -7745,7 +7774,24 @@ neural_build_covariate_fused_tokens <- function(model_info,
   )
   observed_mask <- gathered_present > 0
 
-  z_all <- neural_covariate_z_scores(resp_cov_mat, model_info)
+  invariant_nominal <- neural_schema_encoding_version(model_info$schema_encoding_version) >= 2L
+  type_lookup <- if (!is.null(model_info$covariate_value_type)) {
+    neural_as_jnp_vector(model_info$covariate_value_type, dtype = strenv$jnp$int32)
+  } else {
+    strenv$jnp$zeros(list(n_covariates), dtype = strenv$jnp$int32)
+  }
+  gathered_type <- strenv$jnp$take(type_lookup, idx_safe, axis = 0L)
+
+  # Keep transport codes out of numerical feature generation altogether.
+  # Besides removing spurious distances, this avoids invalid arithmetic in a
+  # branch that would only be masked after the numeric projection.
+  numeric_covariates <- if (invariant_nominal) {
+    strenv$jnp$where(
+      strenv$jnp$reshape(type_lookup == ai(1L), list(1L, n_covariates)),
+      strenv$jnp$zeros_like(resp_cov_mat), resp_cov_mat
+    )
+  } else resp_cov_mat
+  z_all <- neural_covariate_z_scores(numeric_covariates, model_info)
   gathered_z <- strenv$jnp$take_along_axis(
     z_all,
     idx_safe,
@@ -7800,7 +7846,7 @@ neural_build_covariate_fused_tokens <- function(model_info,
     )
     if (!is.null(stats_lookup) && !is.null(meta_lookup)) {
       gathered_values <- strenv$jnp$take_along_axis(
-        resp_cov_mat,
+        numeric_covariates,
         idx_safe,
         axis = 1L
       )
@@ -7890,6 +7936,13 @@ neural_build_covariate_fused_tokens <- function(model_info,
         strenv$jnp$ones(list(1L, 1L, dims), dtype = strenv$dtj)
     }
   }
+  if (invariant_nominal) {
+    # No numeric fallback for a nominal value with missing/unavailable text.
+    value_tok <- strenv$jnp$where(
+      strenv$jnp$expand_dims(gathered_type == ai(1L), axis = 2L),
+      strenv$jnp$zeros_like(value_tok), value_tok
+    )
+  }
   if (!is.null(params$W_covariate_value_text) &&
       !is.null(model_info$covariate_value_text) &&
       !is.null(model_info$covariate_value_text_present)) {
@@ -7917,6 +7970,8 @@ neural_build_covariate_fused_tokens <- function(model_info,
         code_idx <- strenv$jnp$floor(
           gathered_values_for_text + strenv$jnp$array(0.5, dtype = strenv$dtj)
         )$astype(strenv$jnp$int32)
+        valid_code <- (gathered_values_for_text == code_idx) &
+          (code_idx >= ai(0L)) & (code_idx < ai(n_value_codes))
         code_idx <- strenv$jnp$clip(code_idx, ai(0L), ai(n_value_codes - 1L))
         flat_idx <- idx_safe * ai(n_value_codes) + code_idx
         flat_text <- strenv$jnp$reshape(
@@ -7943,6 +7998,9 @@ neural_build_covariate_fused_tokens <- function(model_info,
             list(ai(n_covariates * n_value_codes))
           )
           gathered_text_present <- strenv$jnp$take(flat_present, flat_idx, axis = 0L) > 0
+          if (invariant_nominal) {
+            gathered_text_present <- gathered_text_present & ((gathered_type != ai(1L)) | valid_code)
+          }
         }
         value_text_tok <- strenv$jnp$einsum(
           "nsd,dm->nsm",
@@ -7954,12 +8012,6 @@ neural_build_covariate_fused_tokens <- function(model_info,
           schema_dropout_masks,
           "schema_text_covariate_value"
         )
-        type_lookup <- if (!is.null(model_info$covariate_value_type)) {
-          neural_as_jnp_vector(model_info$covariate_value_type, dtype = strenv$jnp$int32)
-        } else {
-          strenv$jnp$zeros(list(n_covariates), dtype = strenv$jnp$int32)
-        }
-        gathered_type <- strenv$jnp$take(type_lookup, idx_safe, axis = 0L)
         use_value_text <- gathered_text_present & observed_mask & idx_valid
         nominal_text <- strenv$jnp$expand_dims(use_value_text & (gathered_type == ai(1L)), axis = 2L)
         ordered_text <- strenv$jnp$expand_dims(use_value_text & (gathered_type == ai(2L)), axis = 2L)
@@ -12203,9 +12255,13 @@ cs2step_compact_covariate_profiles <- function(x,
                                                rows = NULL,
                                                experiment_index = NULL,
                                                covariate_names = NULL,
-                                               default_experiment_index = NULL) {
+                                               default_experiment_index = NULL,
+                                               covariate_value_type = NULL,
+                                               schema_encoding_version = 1L) {
   covariate_names <- as.character(covariate_names %||% x$covariate_names %||% character(0))
   n_covariates <- length(covariate_names)
+  schema_encoding_version <- neural_schema_encoding_version(schema_encoding_version)
+  covariate_value_type <- neural_covariate_value_types(covariate_value_type, n_covariates)
   default_stats_row <- neural_default_covariate_value_stats_row()
   default_meta_row <- neural_default_covariate_value_metadata_row()
   if (n_covariates < 1L || is.null(x)) {
@@ -12249,6 +12305,10 @@ cs2step_compact_covariate_profiles <- function(x,
     for (j in seq_along(present_cols)) {
       col_idx <- present_cols[[j]]
       vals <- vals_mat[, j]
+      if (schema_encoding_version >= 2L) {
+        missing_rows <- (block$missing_rows_by_col %||% list())[[as.character(col_idx)]] %||% integer(0)
+        vals[local_rows %in% missing_rows] <- NA_real_
+      }
       vals <- vals[is.finite(vals)]
       if (length(vals) > 0L) {
         key <- as.character(col_idx)
@@ -12272,7 +12332,11 @@ cs2step_compact_covariate_profiles <- function(x,
       vals <- values_list[[as.character(j)]] %||% numeric(0)
       present <- c(rep(1, length(vals)), rep(0, max(0L, rows_n - length(vals))))
       x_col <- c(vals, rep(0, max(0L, rows_n - length(vals))))
-      summary_j <- neural_covariate_distribution_summary(x_col = x_col, present_col = present)
+      summary_j <- neural_covariate_distribution_summary(
+        x_col = x_col, present_col = present,
+        covariate_value_type = covariate_value_type[[j]],
+        schema_encoding_version = schema_encoding_version
+      )
       stats_mat[j, ] <- summary_j$stats
       meta_mat[j, ] <- summary_j$metadata
     }
@@ -13124,6 +13188,7 @@ generate_ModelOutcome_neural <- function(){
     neural_token_info = neural_token_info_use,
     mcmc_control = mcmc_control
   )
+  schema_encoding_version <- neural_token_info_use$schema_encoding_version
   group_context_schema <- neural_token_info_use$group_context_schema %||% list()
   group_context_tokenization <- tolower(as.character(
     group_context_schema$tokenization %||%
@@ -14162,7 +14227,9 @@ generate_ModelOutcome_neural <- function(){
       rows = compact_covariate_rows,
       experiment_index = experiment_index_use,
       covariate_names = covariate_names_override,
-      default_experiment_index = default_experiment_index
+      default_experiment_index = default_experiment_index,
+      covariate_value_type = covariate_value_type,
+      schema_encoding_version = schema_encoding_version
     )
   } else {
     NULL
@@ -14225,10 +14292,17 @@ generate_ModelOutcome_neural <- function(){
       X_present_mat = X_present_use,
       experiment_index = experiment_index_use,
       covariate_names = covariate_names_override,
-      default_experiment_index = default_experiment_index
+      default_experiment_index = default_experiment_index,
+      covariate_value_type = covariate_value_type,
+      schema_encoding_version = schema_encoding_version
     )
   }
   covariate_value_stats_by_experiment <- covariate_distribution_profiles$by_experiment %||% list()
+  if (schema_encoding_version >= 2L && n_resp_covariates > 0L) {
+    nominal <- neural_covariate_value_types(covariate_value_type, n_resp_covariates) == 1L
+    resp_cov_mean[nominal] <- 0
+    resp_cov_scale[nominal] <- 1
+  }
   default_covariate_value_stats <- covariate_distribution_profiles$default_stats %||% NULL
   covariate_value_metadata_by_experiment <- covariate_distribution_profiles$metadata_by_experiment %||% list()
   default_covariate_value_metadata <- covariate_distribution_profiles$default_metadata %||% NULL
@@ -16998,6 +17072,7 @@ generate_ModelOutcome_neural <- function(){
       covariate_value_text = covariate_value_text,
       covariate_value_text_present = covariate_value_text_present,
       covariate_value_type = covariate_value_type,
+      schema_encoding_version = schema_encoding_version,
       max_covariate_tokens = max_covariate_tokens,
       default_experiment_index = default_experiment_index,
       token_family_levels = token_family_levels,
@@ -17822,6 +17897,7 @@ generate_ModelOutcome_neural <- function(){
       covariate_value_text = covariate_value_text,
       covariate_value_text_present = covariate_value_text_present,
       covariate_value_type = covariate_value_type,
+      schema_encoding_version = schema_encoding_version,
       max_covariate_tokens = max_covariate_tokens,
       default_experiment_index = default_experiment_index,
       token_family_levels = token_family_levels,
@@ -19891,6 +19967,7 @@ generate_ModelOutcome_neural <- function(){
     covariate_value_text = covariate_value_text,
     covariate_value_text_present = covariate_value_text_present,
     covariate_value_type = covariate_value_type,
+    schema_encoding_version = schema_encoding_version,
     factor_name_text = factor_name_text,
     level_name_text = level_name_text,
     factor_order_by_experiment = factor_order_by_experiment,
@@ -24079,6 +24156,7 @@ generate_ModelOutcome_neural <- function(){
     covariate_value_text = covariate_value_text,
     covariate_value_text_present = covariate_value_text_present,
     covariate_value_type = covariate_value_type,
+    schema_encoding_version = schema_encoding_version,
     factor_name_text = factor_name_text,
     level_name_text = level_name_text,
     factor_order_by_experiment = factor_order_by_experiment,
@@ -25143,6 +25221,7 @@ generate_ModelOutcome_neural <- function(){
     covariate_value_text = covariate_value_text,
     covariate_value_text_present = covariate_value_text_present,
     covariate_value_type = covariate_value_type,
+    schema_encoding_version = schema_encoding_version,
     factor_order_by_experiment = factor_order_by_experiment,
     default_factor_order = default_factor_order,
     factor_tokenization = factor_tokenization,

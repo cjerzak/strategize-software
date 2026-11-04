@@ -45,5 +45,8 @@ previously had to infer by source-sniffing or \code{formals()} probing:
     \code{svi_weight_decay} (decoupled decay on Muon hidden matrices, applied
     as \eqn{lr(t) \cdot decay \cdot p}) and
     \code{svi_weight_decay_batch_scaling} (also apply the LR batch factor).}
+  \item{\code{schema_invariance_v2}}{Versioned schema inputs use type-aware
+    nominal covariate summaries and a code-independent fallback when category
+    text is unavailable. Saved models without a version retain version 1.}
 }
 }

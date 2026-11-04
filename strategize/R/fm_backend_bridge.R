@@ -35,6 +35,9 @@
 #'     \code{svi_weight_decay} (decoupled decay on Muon hidden matrices, applied
 #'     as \eqn{lr(t) \cdot decay \cdot p}) and
 #'     \code{svi_weight_decay_batch_scaling} (also apply the LR batch factor).}
+#'   \item{\code{schema_invariance_v2}}{Versioned schema inputs use type-aware
+#'     nominal covariate summaries and a code-independent fallback when category
+#'     text is unavailable. Saved models without a version retain version 1.}
 #' }
 #'
 #' @return A named list of helper functions, the shared JAX environment,
@@ -51,7 +54,7 @@ strategize_fm_backend <- function() {
       "data_parallel_svi_v1", "full_svi_state_resume", "transformer_moe_v1", "mla_dsa_v1",
       "looped_transformer_v1", "looped_transformer_v2", "strict_muon_optimizer_v1",
       "level_aux_text_v1", "uncertainty_scope_none_v1", "residual_init_policy_v1",
-      "svi_weight_decay_v1"
+      "svi_weight_decay_v1", "schema_invariance_v2"
     ),
     `%||%` = `%||%`,
     initialize_jax = initialize_jax,

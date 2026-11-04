@@ -86,6 +86,12 @@ cs2step_predictor_request_fingerprint <- function(Y,
                                                   neural_mcmc_control = NULL,
                                                   use_regularization = TRUE,
                                                   nFolds_glm = 3L) {
+  if (identical(model, "neural")) {
+    neural_mcmc_control <- neural_mcmc_control %||% list()
+    neural_mcmc_control$schema_encoding_version <- neural_training_schema_encoding_version(
+      control = neural_mcmc_control
+    )
+  }
   cs2step_artifact_fingerprint(
     kind = "strategic_prediction_request",
     fields = list(
@@ -152,6 +158,7 @@ cs2step_neural_outcome_request_fingerprint <- function(Y,
         names_list = names_list,
         factor_levels = factor_levels,
         p_list = p_list,
+        schema_encoding_version = neural_training_schema_encoding_version(neural_token_info, mcmc_control),
         neural_token_info = neural_token_info
       ),
       model = list(
