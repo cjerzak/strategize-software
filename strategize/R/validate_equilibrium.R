@@ -138,6 +138,11 @@ validate_equilibrium <- function(result,
     stop("nMonte must be a positive integer.")
   }
 
+  resolution <- as.integer(resolution)
+  if (is.na(resolution) || resolution < 1L) {
+    stop("resolution must be a positive integer.")
+  }
+
   if (!is.null(seed)) {
     seed <- as.integer(seed)
     if (is.na(seed) || seed < 0L) {
@@ -298,6 +303,13 @@ validate_equilibrium <- function(result,
   a_i_ast_current <- result$a_i_ast
   a_i_dag_current <- result$a_i_dag
 
+  current_ast_num <- tryCatch(as.numeric(strenv$np$array(a_i_ast_current)), error = function(e) numeric(0))
+  current_dag_num <- tryCatch(as.numeric(strenv$np$array(a_i_dag_current)), error = function(e) numeric(0))
+  if (length(current_ast_num) < 1L || length(current_dag_num) < 1L ||
+      any(!is.finite(current_ast_num)) || any(!is.finite(current_dag_num))) {
+    stop("validate_equilibrium() requires finite non-empty strategy parameters (a_i_ast, a_i_dag).")
+  }
+
   # Get model parameters
   REGRESSION_PARAMS_ast <- result$REGRESSION_PARAMETERS_ast
   REGRESSION_PARAMS_dag <- result$REGRESSION_PARAMETERS_dag
@@ -333,7 +345,10 @@ validate_equilibrium <- function(result,
   COEFFICIENTS_dag0 <- params_dag0[[2]]
 
   # Functions to evaluate Q at given strategies. The grid/random best-response
-  # paths use batched evaluators so independent candidates stay inside JAX.
+  # paths use batched evaluators with two-stage Common Random Numbers (CRN):
+  # Stage 1 screens all candidates under a shared screening PRNGKey, and
+  # Stage 2 confirms the selected deviation against the incumbent on a fresh
+  # paired confirmation PRNGKey to eliminate max-of-N MC selection bias.
   seed_counter <- 0L
   next_seed_ids <- function(n = 1L) {
     n <- as.integer(n)
@@ -343,7 +358,7 @@ validate_equilibrium <- function(result,
     if (is.null(seed)) {
       return(sample.int(.Machine$integer.max - 1L, n, replace = TRUE))
     }
-    ids <- as.integer(seed + seq.int(seed_counter, length.out = n))
+    ids <- as.integer((as.numeric(seed) + seq.int(seed_counter, length.out = n)) %% 2147483647)
     seed_counter <<- seed_counter + n
     ids
   }
@@ -387,33 +402,51 @@ validate_equilibrium <- function(result,
     }, in_axes = list(0L, 0L))(a_dag_candidates, seed_ids)
   })
 
+  confirm_seed_ast <- next_seed_ids(1L)[[1L]]
+  confirm_seed_dag <- next_seed_ids(1L)[[1L]]
+
   q_evaluator <- list(
-    scalar = function(a_ast, a_dag, Q_SIGN = 1.0) {
+    confirm_seed_ast = confirm_seed_ast,
+    confirm_seed_dag = confirm_seed_dag,
+    scalar = function(a_ast, a_dag, Q_SIGN = 1.0, seed_id = NULL) {
+      use_seed <- if (is.null(seed_id)) {
+        if (Q_SIGN >= 0) confirm_seed_ast else confirm_seed_dag
+      } else {
+        as.integer(seed_id)[[1L]]
+      }
       value <- eval_Q_scalar_jit(
         a_ast,
         a_dag,
         strenv$jnp$array(Q_SIGN),
-        strenv$jnp$array(next_seed_ids(1L)[[1L]])$astype(strenv$jnp$int32)
+        strenv$jnp$array(use_seed)$astype(strenv$jnp$int32)
       )
       to_numeric_jax(value)
     },
-    batch_ast = function(a_ast_candidates, fixed_a_dag, Q_SIGN = 1.0) {
+    batch_ast = function(a_ast_candidates, fixed_a_dag, Q_SIGN = 1.0, seed_id = NULL) {
       n_candidates <- as.integer(a_ast_candidates$shape[[1]])
+      use_seed <- if (is.null(seed_id)) next_seed_ids(1L)[[1L]] else as.integer(seed_id)[[1L]]
+      seed_vec <- strenv$jnp$atleast_1d(
+        strenv$jnp$array(rep.int(use_seed, n_candidates))$astype(strenv$jnp$int32)
+      )
       values <- eval_Q_batch_ast_jit(
         a_ast_candidates,
         fixed_a_dag,
         strenv$jnp$array(Q_SIGN),
-        strenv$jnp$array(next_seed_ids(n_candidates))$astype(strenv$jnp$int32)
+        seed_vec
       )
       to_numeric_jax(values)
     },
-    batch_dag = function(fixed_a_ast, a_dag_candidates, Q_SIGN = -1.0) {
+    batch_dag = function(fixed_a_ast, a_dag_candidates, Q_SIGN = -1.0, seed_id = NULL) {
       n_candidates <- as.integer(a_dag_candidates$shape[[1]])
+      use_seed <- if (is.null(seed_id)) next_seed_ids(1L)[[1L]] else as.integer(seed_id)[[1L]]
+      seed_vec <- strenv$jnp$atleast_1d(
+        strenv$jnp$array(rep.int(use_seed, n_candidates))$astype(strenv$jnp$int32)
+      )
       values <- eval_Q_batch_dag_jit(
         fixed_a_ast,
         a_dag_candidates,
         strenv$jnp$array(Q_SIGN),
-        strenv$jnp$array(next_seed_ids(n_candidates))$astype(strenv$jnp$int32)
+        seed_vec
       )
       to_numeric_jax(values)
     }
@@ -425,9 +458,9 @@ validate_equilibrium <- function(result,
     message("  Using batched JAX best-response evaluation")
   }
 
-  # Evaluate Q at current solution
-  Q_current_ast <- eval_Q(a_i_ast_current, a_i_dag_current, Q_SIGN = 1.0)
-  Q_current_dag <- eval_Q(a_i_ast_current, a_i_dag_current, Q_SIGN = -1.0)
+  # Evaluate Q at current solution on paired confirmation seeds
+  Q_current_ast <- eval_Q(a_i_ast_current, a_i_dag_current, Q_SIGN = 1.0, seed_id = confirm_seed_ast)
+  Q_current_dag <- eval_Q(a_i_ast_current, a_i_dag_current, Q_SIGN = -1.0, seed_id = confirm_seed_dag)
 
   if (verbose) message(sprintf("  Current Q (AST perspective): %.4f", Q_current_ast))
 
@@ -444,23 +477,27 @@ validate_equilibrium <- function(result,
     )
   }
 
-  # Compute BR errors
+  # Compute BR errors safely when objective evaluations contain non-finite values
   br_error_ast <- br_result$Q_br_ast - Q_current_ast
   br_error_dag <- br_result$Q_br_dag - Q_current_dag
 
-  # Ensure errors are non-negative (numerical issues can cause small negatives)
-  br_error_ast <- max(0, br_error_ast)
-  br_error_dag <- max(0, br_error_dag)
-
-  is_equilibrium <- (br_error_ast < tolerance) && (br_error_dag < tolerance)
+  if (!is.finite(br_error_ast) || !is.finite(br_error_dag)) {
+    br_error_ast <- if (is.finite(br_error_ast)) max(0, br_error_ast) else NA_real_
+    br_error_dag <- if (is.finite(br_error_dag)) max(0, br_error_dag) else NA_real_
+    is_equilibrium <- FALSE
+  } else {
+    br_error_ast <- max(0, br_error_ast)
+    br_error_dag <- max(0, br_error_dag)
+    is_equilibrium <- (br_error_ast < tolerance) && (br_error_dag < tolerance)
+  }
 
   if (verbose) {
     message(sprintf("  BR Error (AST): %.4f %s",
                     br_error_ast,
-                    ifelse(br_error_ast < tolerance, "[PASS]", "[FAIL]")))
+                    ifelse(isTRUE(br_error_ast < tolerance), "[PASS]", "[FAIL]")))
     message(sprintf("  BR Error (DAG): %.4f %s",
                     br_error_dag,
-                    ifelse(br_error_dag < tolerance, "[PASS]", "[FAIL]")))
+                    ifelse(isTRUE(br_error_dag < tolerance), "[PASS]", "[FAIL]")))
     if (is_equilibrium) {
       message("  Result: Validated as Nash equilibrium")
     } else {
@@ -492,6 +529,129 @@ validate_equilibrium <- function(result,
 }
 
 
+#' Internal: Resolve logit-to-factor locator for best-response search
+#' @keywords internal
+#' @noRd
+resolve_br_d_locator <- function(result, n_params) {
+  strenv <- result$strenv
+  d_loc <- result$d_locator
+  if (!is.null(d_loc)) {
+    d_loc <- tryCatch({
+      if (!is.null(strenv) && !is.null(strenv$np)) {
+        as.integer(strenv$np$array(d_loc))
+      } else {
+        as.integer(d_loc)
+      }
+    }, error = function(e) {
+      tryCatch(as.integer(d_loc), error = function(e2) NULL)
+    })
+    if (!is.null(d_loc) && length(d_loc) == n_params && !anyNA(d_loc)) {
+      return(d_loc)
+    }
+  }
+  fl <- result$factor_levels
+  if (!is.null(fl)) {
+    fl_int <- tryCatch(as.integer(fl), error = function(e) NULL)
+    if (!is.null(fl_int) && !anyNA(fl_int) && all(fl_int >= 1L)) {
+      d_from_fl <- unlist(lapply(seq_along(fl_int), function(d) {
+        rep.int(d, max(0L, fl_int[[d]] - 1L))
+      }), use.names = FALSE)
+      if (length(d_from_fl) == n_params) {
+        return(as.integer(d_from_fl))
+      }
+    }
+  }
+  NULL
+}
+
+
+#' Internal: Deduplicate candidate matrix rows while preserving row 1 (incumbent)
+#' @keywords internal
+#' @noRd
+deduplicate_br_candidates <- function(candidates, n_params) {
+  mat <- matrix(as.numeric(candidates), ncol = n_params)
+  keep <- !duplicated(round(mat, digits = 7L))
+  keep[[1L]] <- TRUE
+  mat[keep, , drop = FALSE]
+}
+
+
+#' Internal: Construct global, coordinate-wise, factor-block, and joint saturation anchors
+#' @keywords internal
+#' @noRd
+build_global_br_anchors <- function(current, n_params, d_locator = NULL,
+                                    search_range = 2.0, wide_range = 8.0) {
+  flipped <- pmax(-wide_range, pmin(wide_range, -current))
+  whole_anchors <- rbind(
+    rep.int(0.0, n_params),
+    flipped,
+    rep.int(-wide_range, n_params),
+    rep.int(wide_range, n_params)
+  )
+
+  coord_grid <- c(-wide_range, -4.0, -2.0, 0.0, 2.0, 4.0, wide_range)
+  coord_blocks <- lapply(seq_len(n_params), function(j) {
+    vals <- unique(c(coord_grid, flipped[[j]]))
+    mat <- matrix(current, nrow = length(vals), ncol = n_params, byrow = TRUE)
+    mat[, j] <- vals
+    mat
+  })
+  coord_anchors <- do.call(rbind, coord_blocks)
+
+  sat_anchors <- NULL
+  sat_idx <- which(abs(current) > search_range)
+  if (length(sat_idx) >= 2L) {
+    joint_sat <- matrix(current, nrow = 4L, ncol = n_params, byrow = TRUE)
+    joint_sat[1L, sat_idx] <- 0.0
+    joint_sat[2L, sat_idx] <- flipped[sat_idx]
+    joint_sat[3L, sat_idx] <- -wide_range
+    joint_sat[4L, sat_idx] <- wide_range
+
+    ord_sat <- sat_idx[order(abs(current[sat_idx]), decreasing = TRUE)]
+    top_sat <- ord_sat[seq_len(min(length(ord_sat), 8L))]
+    pair_mat <- utils::combn(top_sat, 2L)
+    pair_grid <- as.matrix(expand.grid(
+      c(-wide_range, 0.0, wide_range),
+      c(-wide_range, 0.0, wide_range)
+    ))
+    pair_list <- lapply(seq_len(ncol(pair_mat)), function(col_k) {
+      j1 <- pair_mat[1L, col_k]
+      j2 <- pair_mat[2L, col_k]
+      mat <- matrix(current, nrow = nrow(pair_grid), ncol = n_params, byrow = TRUE)
+      mat[, j1] <- pair_grid[, 1L]
+      mat[, j2] <- pair_grid[, 2L]
+      mat
+    })
+    sat_anchors <- rbind(joint_sat, do.call(rbind, pair_list))
+  }
+
+  block_anchors <- NULL
+  if (!is.null(d_locator) && length(d_locator) == n_params) {
+    groups <- split(seq_len(n_params), factor(d_locator, levels = unique(d_locator)))
+    multi_groups <- groups[vapply(groups, length, integer(1L)) >= 2L]
+    if (length(multi_groups) > 0L) {
+      block_list <- lapply(multi_groups, function(idx) {
+        m_d <- length(idx)
+        base_rows <- matrix(current, nrow = 3L + m_d, ncol = n_params, byrow = TRUE)
+        base_rows[1L, idx] <- 0.0
+        base_rows[2L, idx] <- -wide_range
+        base_rows[3L, idx] <- flipped[idx]
+        corner_sub <- matrix(-wide_range, nrow = m_d, ncol = m_d)
+        diag(corner_sub) <- wide_range
+        base_rows[3L + seq_len(m_d), idx] <- corner_sub
+        base_rows
+      })
+      block_anchors <- do.call(rbind, block_list)
+    }
+  }
+
+  out <- rbind(whole_anchors, coord_anchors, sat_anchors, block_anchors)
+  colnames(out) <- NULL
+  rownames(out) <- NULL
+  matrix(as.numeric(out), ncol = n_params)
+}
+
+
 #' Internal: Grid search for best response
 #' @keywords internal
 #' @noRd
@@ -516,32 +676,56 @@ find_best_response_grid <- function(result, a_i_ast_current, a_i_dag_current,
                                       q_evaluator, resolution * 100, verbose))
   }
 
-  # Generate grid points in the unconstrained parameter space
-  # We search around the current solution
+  # Generate local + global candidates in unconstrained logit space
   current_ast <- as.numeric(strenv$np$array(a_i_ast_current))
   current_dag <- as.numeric(strenv$np$array(a_i_dag_current))
 
-  # Search range: +/- 2 units in unconstrained space
   search_range <- 2.0
-  grid_offsets_1d <- seq(-search_range, search_range, length.out = resolution)
+  wide_range <- max(search_range, 8.0)
+  resolution_int <- max(2L, as.integer(resolution))
+  grid_offsets_1d <- seq(-search_range, search_range, length.out = resolution_int)
+  global_res_1d <- as.integer(2L * ceiling(resolution_int / 2L) + 1L)
+  global_grid_1d <- seq(-wide_range, wide_range, length.out = global_res_1d)
+  d_loc_ast <- resolve_br_d_locator(result, n_params_ast)
+  d_loc_dag <- resolve_br_d_locator(result, n_params_dag)
 
-  build_grid_candidates <- function(current, n_params) {
+  build_grid_candidates <- function(current, n_params, d_loc) {
+    anchor_cands <- build_global_br_anchors(
+      current, n_params, d_loc, search_range = search_range, wide_range = wide_range
+    )
     if (n_params == 1L) {
-      candidates <- matrix(current + grid_offsets_1d, ncol = 1L)
+      local_cands <- matrix(current + grid_offsets_1d, ncol = 1L)
+      global_cands <- matrix(global_grid_1d, ncol = 1L)
+      candidates <- rbind(local_cands, global_cands, anchor_cands)
     } else if (n_params <= 2L) {
       grid_offsets <- as.matrix(expand.grid(rep(list(grid_offsets_1d), n_params)))
-      candidates <- sweep(grid_offsets, 2L, current, "+")
+      local_cands <- sweep(grid_offsets, 2L, current, "+")
+      global_res_2d <- as.integer(2L * ceiling(max(11L, ceiling(resolution_int / 2L)) / 2L) + 1L)
+      global_1d_coarse <- seq(-wide_range, wide_range, length.out = global_res_2d)
+      global_cands <- as.matrix(expand.grid(rep(list(global_1d_coarse), n_params)))
+      candidates <- rbind(local_cands, global_cands, anchor_cands)
     } else {
-      n_candidates <- as.integer(resolution^2)
+      n_candidates <- as.integer(resolution_int^2)
       offsets <- matrix(
         runif(n_candidates * n_params, -search_range, search_range),
         nrow = n_candidates,
         ncol = n_params,
         byrow = TRUE
       )
-      candidates <- sweep(offsets, 2L, current, "+")
+      local_cands <- sweep(offsets, 2L, current, "+")
+      n_global <- max(64L, as.integer(ceiling(n_candidates / 2L)))
+      global_cands <- matrix(
+        runif(n_global * n_params, -wide_range, wide_range),
+        nrow = n_global,
+        ncol = n_params,
+        byrow = TRUE
+      )
+      candidates <- rbind(local_cands, global_cands, anchor_cands)
     }
-    rbind(current, candidates)
+    deduplicate_br_candidates(
+      rbind(matrix(current, nrow = 1L, ncol = n_params), candidates),
+      n_params
+    )
   }
 
   as_jax_candidates <- function(candidates, template) {
@@ -549,21 +733,41 @@ find_best_response_grid <- function(result, a_i_ast_current, a_i_dag_current,
     tryCatch(out$astype(template$dtype), error = function(e) out)
   }
 
-  ast_candidates <- build_grid_candidates(current_ast, n_params_ast)
+  ast_candidates <- build_grid_candidates(current_ast, n_params_ast, d_loc_ast)
   ast_candidates_jnp <- as_jax_candidates(ast_candidates, a_i_ast_current)
   ast_values <- q_evaluator$batch_ast(ast_candidates_jnp, a_i_dag_current, Q_SIGN = 1.0)
   best_ast_idx <- which.max(ast_values)
-  best_Q_ast <- ast_values[[best_ast_idx]]
-  best_a_ast <- strenv$jnp$take(ast_candidates_jnp, as.integer(best_ast_idx - 1L), axis = 0L)
+  if (length(best_ast_idx) == 0L) {
+    best_a_ast <- strenv$jnp$take(ast_candidates_jnp, 0L, axis = 0L)
+    best_Q_ast <- NA_real_
+  } else {
+    best_a_ast <- strenv$jnp$take(ast_candidates_jnp, as.integer(best_ast_idx - 1L), axis = 0L)
+    best_Q_ast <- q_evaluator$batch_ast(
+      strenv$jnp$expand_dims(best_a_ast, 0L),
+      a_i_dag_current,
+      Q_SIGN = 1.0,
+      seed_id = q_evaluator$confirm_seed_ast
+    )[[1L]]
+  }
 
   # Find best response for DAG (fixing AST)
   # Note: DAG minimizes, so we use Q_SIGN = -1 and look for max of that
-  dag_candidates <- build_grid_candidates(current_dag, n_params_dag)
+  dag_candidates <- build_grid_candidates(current_dag, n_params_dag, d_loc_dag)
   dag_candidates_jnp <- as_jax_candidates(dag_candidates, a_i_dag_current)
   dag_values <- q_evaluator$batch_dag(a_i_ast_current, dag_candidates_jnp, Q_SIGN = -1.0)
   best_dag_idx <- which.max(dag_values)
-  best_Q_dag <- dag_values[[best_dag_idx]]
-  best_a_dag <- strenv$jnp$take(dag_candidates_jnp, as.integer(best_dag_idx - 1L), axis = 0L)
+  if (length(best_dag_idx) == 0L) {
+    best_a_dag <- strenv$jnp$take(dag_candidates_jnp, 0L, axis = 0L)
+    best_Q_dag <- NA_real_
+  } else {
+    best_a_dag <- strenv$jnp$take(dag_candidates_jnp, as.integer(best_dag_idx - 1L), axis = 0L)
+    best_Q_dag <- q_evaluator$batch_dag(
+      a_i_ast_current,
+      strenv$jnp$expand_dims(best_a_dag, 0L),
+      Q_SIGN = -1.0,
+      seed_id = q_evaluator$confirm_seed_dag
+    )[[1L]]
+  }
 
   return(list(
     Q_br_ast = best_Q_ast,
@@ -589,16 +793,38 @@ find_best_response_random <- function(result, a_i_ast_current, a_i_dag_current,
   n_params_dag <- length(current_dag)
 
   search_range <- 2.0
+  wide_range <- max(search_range, 8.0)
+  d_loc_ast <- resolve_br_d_locator(result, n_params_ast)
+  d_loc_dag <- resolve_br_d_locator(result, n_params_dag)
 
-  build_random_candidates <- function(current, n_params) {
-    n_samples_int <- as.integer(n_samples)
+  build_random_candidates <- function(current, n_params, d_loc) {
+    n_samples_int <- max(1L, as.integer(n_samples))
     offsets <- matrix(
       rnorm(n_samples_int * n_params, mean = 0, sd = search_range / 2),
       nrow = n_samples_int,
       ncol = n_params,
       byrow = TRUE
     )
-    rbind(current, sweep(offsets, 2L, current, "+"))
+    local_cands <- sweep(offsets, 2L, current, "+")
+    n_global <- max(64L, as.integer(ceiling(n_samples_int / 4L)))
+    global_cands <- matrix(
+      runif(n_global * n_params, -wide_range, wide_range),
+      nrow = n_global,
+      ncol = n_params,
+      byrow = TRUE
+    )
+    anchor_cands <- build_global_br_anchors(
+      current, n_params, d_loc, search_range = search_range, wide_range = wide_range
+    )
+    deduplicate_br_candidates(
+      rbind(
+        matrix(current, nrow = 1L, ncol = n_params),
+        local_cands,
+        global_cands,
+        anchor_cands
+      ),
+      n_params
+    )
   }
 
   as_jax_candidates <- function(candidates, template) {
@@ -607,20 +833,40 @@ find_best_response_random <- function(result, a_i_ast_current, a_i_dag_current,
   }
 
   # Find best response for AST
-  ast_candidates <- build_random_candidates(current_ast, n_params_ast)
+  ast_candidates <- build_random_candidates(current_ast, n_params_ast, d_loc_ast)
   ast_candidates_jnp <- as_jax_candidates(ast_candidates, a_i_ast_current)
   ast_values <- q_evaluator$batch_ast(ast_candidates_jnp, a_i_dag_current, Q_SIGN = 1.0)
   best_ast_idx <- which.max(ast_values)
-  best_Q_ast <- ast_values[[best_ast_idx]]
-  best_a_ast <- strenv$jnp$take(ast_candidates_jnp, as.integer(best_ast_idx - 1L), axis = 0L)
+  if (length(best_ast_idx) == 0L) {
+    best_a_ast <- strenv$jnp$take(ast_candidates_jnp, 0L, axis = 0L)
+    best_Q_ast <- NA_real_
+  } else {
+    best_a_ast <- strenv$jnp$take(ast_candidates_jnp, as.integer(best_ast_idx - 1L), axis = 0L)
+    best_Q_ast <- q_evaluator$batch_ast(
+      strenv$jnp$expand_dims(best_a_ast, 0L),
+      a_i_dag_current,
+      Q_SIGN = 1.0,
+      seed_id = q_evaluator$confirm_seed_ast
+    )[[1L]]
+  }
 
   # Find best response for DAG
-  dag_candidates <- build_random_candidates(current_dag, n_params_dag)
+  dag_candidates <- build_random_candidates(current_dag, n_params_dag, d_loc_dag)
   dag_candidates_jnp <- as_jax_candidates(dag_candidates, a_i_dag_current)
   dag_values <- q_evaluator$batch_dag(a_i_ast_current, dag_candidates_jnp, Q_SIGN = -1.0)
   best_dag_idx <- which.max(dag_values)
-  best_Q_dag <- dag_values[[best_dag_idx]]
-  best_a_dag <- strenv$jnp$take(dag_candidates_jnp, as.integer(best_dag_idx - 1L), axis = 0L)
+  if (length(best_dag_idx) == 0L) {
+    best_a_dag <- strenv$jnp$take(dag_candidates_jnp, 0L, axis = 0L)
+    best_Q_dag <- NA_real_
+  } else {
+    best_a_dag <- strenv$jnp$take(dag_candidates_jnp, as.integer(best_dag_idx - 1L), axis = 0L)
+    best_Q_dag <- q_evaluator$batch_dag(
+      a_i_ast_current,
+      strenv$jnp$expand_dims(best_a_dag, 0L),
+      Q_SIGN = -1.0,
+      seed_id = q_evaluator$confirm_seed_dag
+    )[[1L]]
+  }
 
   return(list(
     Q_br_ast = best_Q_ast,

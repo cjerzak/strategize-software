@@ -1360,25 +1360,45 @@ strategize       <-          function(
   LabelSmoothingFxn <- (function(x, epsilon = 0.01){
       return( (1 - epsilon) * x + epsilon / strenv$jnp$array( x$shape[[1]] )$astype(x$dtype) ) })
   a2Simplex <- compile_fxn(function(a_){
-    exp_a_ <- strenv$jnp$exp(a_)
+    orig_dtype <- a_$dtype
+    work_dtype <- if (identical(orig_dtype, strenv$jnp$float16)) strenv$jnp$float32 else orig_dtype
+    a_work <- a_$astype(work_dtype)
     aOnSimplex <- tapply(1:nrow(a_structure),a_structure$d,function(zer){
-      OnSimplex_ <- strenv$jnp$divide(  strenv$jnp$take(exp_a_, n2int(as.matrix(zer-1L) )),
-                        strenv$jnp$add(
-                          strenv$OneTf_flat,strenv$jnp$sum(strenv$jnp$take(exp_a_, n2int(zer-1L) ) )))
-      OnSimplex_ <- LabelSmoothingFxn( OnSimplex_ )
+      logits_explicit <- strenv$jnp$reshape(
+        strenv$jnp$take(a_work, n2int(as.matrix(zer - 1L))),
+        list(-1L, 1L)
+      )
+      logits_full <- strenv$jnp$concatenate(
+        list(logits_explicit, strenv$jnp$zeros(list(1L, 1L), dtype = work_dtype)),
+        axis = 0L
+      )
+      probs_full <- strenv$jax$nn$softmax(logits_full, axis = 0L)
+      OnSimplex_ <- strenv$jnp$take(
+        probs_full,
+        strenv$jnp$arange(as.integer(length(zer))),
+        axis = 0L
+      )
+      OnSimplex_ <- LabelSmoothingFxn( OnSimplex_ )$astype(orig_dtype)
       return( list( OnSimplex_ ) ) })
     names(aOnSimplex) <- NULL
     return(  strenv$jnp$concatenate(aOnSimplex,0L) )
   })
   a2FullSimplex <- compile_fxn(function(a_){
     # assumes holdout category is LAST 
-    exp_a_ <- strenv$jnp$exp( a_ )
+    orig_dtype <- a_$dtype
+    work_dtype <- if (identical(orig_dtype, strenv$jnp$float16)) strenv$jnp$float32 else orig_dtype
+    a_work <- a_$astype(work_dtype)
     aOnSimplex <- tapply(1:nrow(a_structure_leftoutLdminus1),a_structure_leftoutLdminus1$d,function(zer){
-      exp_a_zer <- strenv$jnp$concatenate(list(strenv$jnp$take(exp_a_, n2int(as.matrix(as.array(zer - 1L) ))),
-                                  strenv$jnp$array(as.matrix(1.))), # last category is exp(0) = 1
-                                  axis = 0L)
-      OnSimplex_ <- strenv$jnp$divide(  exp_a_zer, strenv$jnp$sum(exp_a_zer))
-      OnSimplex_ <- LabelSmoothingFxn( OnSimplex_ )
+      logits_explicit <- strenv$jnp$reshape(
+        strenv$jnp$take(a_work, n2int(as.matrix(as.array(zer - 1L)))),
+        list(-1L, 1L)
+      )
+      logits_full <- strenv$jnp$concatenate(
+        list(logits_explicit, strenv$jnp$zeros(list(1L, 1L), dtype = work_dtype)), # last category is logit 0 (exp(0) = 1)
+        axis = 0L
+      )
+      OnSimplex_ <- strenv$jax$nn$softmax(logits_full, axis = 0L)
+      OnSimplex_ <- LabelSmoothingFxn( OnSimplex_ )$astype(orig_dtype)
       return( list( OnSimplex_ ) ) })
     names( aOnSimplex ) <- NULL
     return( strenv$jnp$concatenate(aOnSimplex,0L)  )
@@ -1485,21 +1505,132 @@ strategize       <-          function(
                                yes = list(a2Simplex),
                                no = list(a2FullSimplex))[[1]]
 
-  ## get exact result
-  pi_star_exact <- -10; if(optim_type %in% c("tryboth") & diff == F){
-    pi_star_exact <- strenv$np$array(
-                                    strenv$getPrettyPi(   getPiStar_exact( EST_COEFFICIENTS_tf )  ,
-                                                           strenv$ParameterizationType,
-                                                           strenv$d_locator_use,       
-                                                           strenv$main_comp_mat,   
-                                                           strenv$shadow_comp_mat
-                                                           ) 
-                                     )  
+  ## get exact result (eligible only for single-party Gaussian GLM with L2 penalty, lambda > 0,
+  ## and strict interior + strictly concave tangent-space Hessian across ALL clusters 1..K)
+  exact_eligible <- identical(optim_type, "tryboth") &&
+    identical(outcome_model_type, "glm") &&
+    identical(glm_family, "gaussian") &&
+    identical(penalty_type, "L2") &&
+    !isTRUE(adversarial) &&
+    !isTRUE(diff) &&
+    length(lambda) == 1L &&
+    is.finite(lambda) &&
+    lambda > 0
+
+  check_exact_cluster_valid <- function(coef_tf_k) {
+    pi_full_k <- tryCatch({
+      as.numeric(strenv$np$array(
+        strenv$getPrettyPi(
+          getPiStar_exact(coef_tf_k),
+          strenv$ParameterizationType,
+          strenv$d_locator_use,
+          strenv$main_comp_mat,
+          strenv$shadow_comp_mat
+        )
+      ))
+    }, error = function(e) numeric(0))
+
+    if (length(pi_full_k) != length(split_vec_full) || any(!is.finite(pi_full_k))) {
+      return(FALSE)
+    }
+    # Require strict interior simplex membership so unconstrained KKT derivatives remain valid
+    if (any(pi_full_k <= 1e-6) || any(pi_full_k >= 1.0 - 1e-6)) {
+      return(FALSE)
+    }
+    fac_sums <- as.numeric(tapply(pi_full_k, split_vec_full, sum))
+    if (any(!is.finite(fac_sums)) || any(abs(fac_sums - 1.0) > 1e-5)) {
+      return(FALSE)
+    }
+
+    # Verify strict negative definiteness of the quadratic objective Hessian on the simplex tangent space
+    coef_num_k <- tryCatch(as.numeric(strenv$np$array(coef_tf_k)), error = function(e) numeric(0))
+    if (length(coef_num_k) < n_main_params || any(!is.finite(coef_num_k))) {
+      return(FALSE)
+    }
+    d_vec_main <- if (!is.null(main_info$d_adj) && length(main_info$d_adj) == nrow(main_info)) {
+      main_info$d_adj
+    } else {
+      main_info$d
+    }
+    Gamma_num <- matrix(0.0, nrow = n_main_params, ncol = n_main_params)
+    if (!is.null(inter_indices_i0) && as.integer(inter_indices_i0$size) > 0L &&
+        !is.null(interaction_info) && nrow(interaction_info) > 0L &&
+        length(coef_num_k) >= n_main_params + nrow(interaction_info)) {
+      inter_coefs_k <- coef_num_k[n_main_params + seq_len(nrow(interaction_info))]
+      id_m <- paste(d_vec_main, main_info$l, sep = "_")
+      int_d <- if (!is.null(interaction_info$d_adj)) interaction_info$d_adj else interaction_info$d
+      int_dp <- if (!is.null(interaction_info$dp_adj)) interaction_info$dp_adj else interaction_info$dp
+      i1 <- match(paste(int_d, interaction_info$l, sep = "_"), id_m)
+      i2 <- match(paste(int_dp, interaction_info$lp, sep = "_"), id_m)
+      valid_r <- which(!is.na(i1) & !is.na(i2))
+      for (r_idx in valid_r) {
+        Gamma_num[i1[[r_idx]], i2[[r_idx]]] <- inter_coefs_k[[r_idx]]
+        Gamma_num[i2[[r_idx]], i1[[r_idx]]] <- inter_coefs_k[[r_idx]]
+      }
+    }
+    if (identical(strenv$ParameterizationType, "Implicit")) {
+      H_red <- Gamma_num - 2.0 * as.numeric(lambda) * diag(n_main_params)
+      for (d_val in unique(d_vec_main)) {
+        idx_d <- which(d_vec_main == d_val)
+        H_red[idx_d, idx_d] <- H_red[idx_d, idx_d] - 2.0 * as.numeric(lambda)
+      }
+    } else {
+      H_full <- Gamma_num - 2.0 * as.numeric(lambda) * diag(n_main_params)
+      Z_blocks <- lapply(unique(d_vec_main), function(d_val) {
+        idx_d <- which(d_vec_main == d_val)
+        L_d <- length(idx_d)
+        if (L_d <= 1L) return(NULL)
+        blk <- matrix(0.0, nrow = n_main_params, ncol = L_d - 1L)
+        blk[idx_d[seq_len(L_d - 1L)], ] <- diag(L_d - 1L)
+        blk[idx_d[[L_d]], ] <- -1.0
+        blk
+      })
+      Z_blocks <- Z_blocks[!vapply(Z_blocks, is.null, logical(1L))]
+      if (!length(Z_blocks)) {
+        return(TRUE)
+      }
+      Z_mat <- do.call(cbind, Z_blocks)
+      H_red <- crossprod(Z_mat, H_full %*% Z_mat)
+    }
+    H_red <- 0.5 * (H_red + t(H_red))
+    if (any(!is.finite(H_red))) {
+      return(FALSE)
+    }
+    eigs <- tryCatch(eigen(H_red, symmetric = TRUE, only.values = TRUE)$values,
+                     error = function(e) NA_real_)
+    all(is.finite(eigs)) && max(eigs) < -1e-6 * max(1.0, abs(as.numeric(lambda)))
   }
 
-  use_exact <- !( use_gd <- (!identical(glm_family, "gaussian") |
-    identical(outcome_model_type, "neural") | any(pi_star_exact<0) | any(pi_star_exact>1)  | adversarial |  diff |
-    (abs(sum(pi_star_exact) - sum(unlist(p_list_full))) > 1e-5) ))
+  pi_star_exact <- -10
+  exact_all_clusters_ok <- FALSE
+  if (exact_eligible) {
+    if (K > 1L) {
+      if (exists("my_mean_full", inherits = TRUE) && !is.null(my_mean_full) &&
+          ncol(as.matrix(my_mean_full)) >= K) {
+        cluster_checks <- vapply(seq_len(K), function(k_idx) {
+          coef_k <- strenv$jnp$array(as.matrix(my_mean_full[-1L, k_idx]), dtype = strenv$dtj)
+          check_exact_cluster_valid(coef_k)
+        }, logical(1L))
+        exact_all_clusters_ok <- all(cluster_checks)
+      }
+    } else {
+      exact_all_clusters_ok <- check_exact_cluster_valid(EST_COEFFICIENTS_tf)
+    }
+    if (exact_all_clusters_ok) {
+      pi_star_exact <- strenv$np$array(
+        strenv$getPrettyPi(
+          getPiStar_exact(EST_COEFFICIENTS_tf),
+          strenv$ParameterizationType,
+          strenv$d_locator_use,
+          strenv$main_comp_mat,
+          strenv$shadow_comp_mat
+        )
+      )
+    }
+  }
+
+  use_exact <- isTRUE(exact_eligible) && isTRUE(exact_all_clusters_ok)
+  use_gd <- !use_exact
   if( use_gd ){
 
   # define GD function
@@ -1604,21 +1735,25 @@ strategize       <-          function(
       return( results_vec )
     }
     results_vec <- FxnForJacobian( list(EST_INTERCEPT_tf,EST_COEFFICIENTS_tf) )
+    n_out_exact <- as.integer(results_vec$shape[[1L]])
+    n_coef_exact <- as.integer(EST_COEFFICIENTS_tf$shape[[1L]])
     jacobian_mat <- NULL
     if (compute_se) {
       jacobian_mat <- strenv$jax$jacobian(FxnForJacobian, 0L)(list(EST_INTERCEPT_tf,
                                                                EST_COEFFICIENTS_tf))
 
-    # reshape jacobian and process results
-    jacobian_mat_exact <- jacobian_mat <- cbind(
-        strenv$np$array(strenv$jnp$squeeze(strenv$jnp$squeeze(strenv$jnp$squeeze(jacobian_mat[[1]],1L),1L))),
-        strenv$np$array(strenv$jnp$squeeze(strenv$jnp$squeeze(strenv$jnp$squeeze(jacobian_mat[[2]],1L),2L))) )
+      # reshape jacobian explicitly to (M, 1) and (M, P)
+      jacobian_mat_exact <- jacobian_mat <- cbind(
+        matrix(as.numeric(strenv$np$array(jacobian_mat[[1L]])), nrow = n_out_exact, ncol = 1L),
+        matrix(as.numeric(strenv$np$array(jacobian_mat[[2L]])), nrow = n_out_exact, ncol = n_coef_exact)
+      )
     }
     vcov_OutcomeModel_blocks <- if (compute_se) list(vcov_OutcomeModel_ast_jnp) else NULL
     vcov_OutcomeModel_concat <- if (compute_se) vcov_OutcomeModel_ast_jnp else NULL
     q_star_exact <- q_star <- strenv$np$array( strenv$jnp$take(results_vec, 0L) )
     pi_star_full <- strenv$np$array( strenv$jnp$take(results_vec,
-                                                     strenv$jnp$array((1L:length(results_vec))[-c(1:3)] -1L)))
+                                                     strenv$jnp$arange(3L, n_out_exact),
+                                                     axis = 0L))
     pi_star_reduced_exact <- getPiStar_exact(EST_COEFFICIENTS_tf)
     pi_star_red_ast <- strenv$jnp$array(as.matrix(strenv$np$array(pi_star_reduced_exact)))
     pi_star_red_dag <- pi_star_red_ast

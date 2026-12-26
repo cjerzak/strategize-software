@@ -181,6 +181,10 @@ Pooled foundation-model training and current semantic zero-overlap adaptation no
 - [Troubleshooting](strategize/vignettes/Troubleshooting.Rmd)
 - [Reference Manual](strategize.pdf)
 
+# Lean verification
+
+The [verification guide](verification/README.md) explains how to run the 5-gate Lean 4 (`StrategizeVerify`) and live R/JAX differential bridge suite (`./verification/verify.sh`). The [results and boundary notes](verification/RESULTS.md) cover KL/L2 product-simplex optimization and equality-constrained KKT solutions, two-player min-max equilibrium certificates and paired primary-general pushforwards, Schema v2 covariate encoding invariances, and cross-fitted IPW/DR policy evaluation.
+
 # License
 
 GPL-3.

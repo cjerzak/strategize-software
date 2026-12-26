@@ -274,3 +274,104 @@ test_that("hessian_available flag is FALSE for non-adversarial mode", {
   expect_false(result$hessian_available)
   expect_equal(result$hessian_skipped_reason, "not_adversarial")
 })
+
+test_that("compute_quadrant_breakdown mc branch preserves primary-general covariance", {
+  skip_on_cran()
+  skip_if_no_jax()
+
+  withr::local_seed(20261226L)
+  n_pairs <- 120L
+  pair_types <- rep(c("cross_A", "cross_B", "same_A", "same_B"), length.out = n_pairs)
+  resp_pair <- ifelse(pair_types %in% c("cross_A", "same_A"), "PartyA", "PartyB")
+  left_grp <- ifelse(pair_types == "same_B", "PartyB", "PartyA")
+  right_grp <- ifelse(pair_types == "same_A", "PartyA", "PartyB")
+  comp_pair <- ifelse(pair_types %in% c("cross_A", "cross_B"), "Different", "Same")
+
+  W_l <- data.frame(feat = sample(c("0", "1"), n_pairs, replace = TRUE), stringsAsFactors = FALSE)
+  W_r <- data.frame(feat = sample(c("0", "1"), n_pairs, replace = TRUE), stringsAsFactors = FALSE)
+  coef_stage <- ifelse(comp_pair == "Same", 3.0, -3.0)
+  y_l <- stats::rbinom(n_pairs, 1L, stats::plogis(coef_stage * ((W_l$feat == "0") - (W_r$feat == "0"))))
+
+  adv_res <- suppressMessages(suppressWarnings(strategize(
+    Y = c(y_l, 1L - y_l),
+    W = rbind(W_l, W_r),
+    p_list = list(feat = c("0" = 0.5, "1" = 0.5)),
+    pair_id = c(seq_len(n_pairs), seq_len(n_pairs)),
+    respondent_id = c(seq_len(n_pairs), seq_len(n_pairs)),
+    respondent_task_id = c(seq_len(n_pairs), seq_len(n_pairs)),
+    profile_order = c(rep(1L, n_pairs), rep(2L, n_pairs)),
+    competing_group_variable_respondent = c(resp_pair, resp_pair),
+    competing_group_variable_candidate = c(left_grp, right_grp),
+    competing_group_competition_variable_candidate = c(comp_pair, comp_pair),
+    adversarial = TRUE, diff = TRUE,
+    lambda = 0.05, penalty_type = "L2",
+    nSGD = 40L, nMonte_adversarial = 30L, nMonte_Qglm = 30L,
+    temperature = 0.05, primary_pushforward = "mc", compute_se = FALSE
+  )))
+  adv_res$a_i_ast <- adv_res$strenv$jnp$array(matrix(0.0, 1L, 1L), dtype = adv_res$a_i_ast$dtype)
+  adv_res$a_i_dag <- adv_res$strenv$jnp$array(matrix(0.0, 1L, 1L), dtype = adv_res$a_i_dag$dtype)
+
+  qb <- strategize:::compute_quadrant_breakdown(adv_res, nMonte = 500L, verbose = FALSE)
+  expect_equal(sum(qb$weights), 1.0, tolerance = 1e-6)
+  expect_true(all(qb$weights >= 0))
+  expect_equal(qb$Q_star, sum(qb$contributions), tolerance = 1e-12)
+
+  # Verify exact parity with paired draw evaluation on PRNGKey(42)
+  se <- adv_res$strenv
+  seed42 <- se$jax$random$PRNGKey(42L)
+  pi_a <- se$a2Simplex_diff_use(adv_res$a_i_ast)
+  pi_b <- se$a2Simplex_diff_use(adv_res$a_i_dag)
+  d1 <- strategize:::draw_profile_samples(pi_a, 500L, seed42, adv_res$temperature,
+                                          se$ParameterizationType, se$d_locator_use,
+                                          sampler = se$getMultinomialSamp)
+  d2 <- strategize:::draw_profile_samples(pi_b, 500L, d1$seed_next, adv_res$temperature,
+                                          se$ParameterizationType, se$d_locator_use,
+                                          sampler = se$getMultinomialSamp)
+  d3 <- strategize:::draw_profile_samples(adv_res$SLATE_VEC_ast, 500L, d2$seed_next, adv_res$temperature,
+                                          se$ParameterizationType, se$d_locator_use,
+                                          sampler = se$getMultinomialSamp)
+  d4 <- strategize:::draw_profile_samples(adv_res$SLATE_VEC_dag, 500L, d3$seed_next, adv_res$temperature,
+                                          se$ParameterizationType, se$d_locator_use,
+                                          sampler = se$getMultinomialSamp)
+  p_ast0 <- adv_res$gather_fxn(adv_res$REGRESSION_PARAMETERS_ast0)
+  p_dag0 <- adv_res$gather_fxn(adv_res$REGRESSION_PARAMETERS_dag0)
+  p_ast <- adv_res$gather_fxn(adv_res$REGRESSION_PARAMETERS_ast)
+  p_dag <- adv_res$gather_fxn(adv_res$REGRESSION_PARAMETERS_dag)
+  sg_fn <- get("getQStar_diff_SingleGroup", envir = environment(adv_res$getQPiStar_gd))
+  ps <- se$jnp$array(as.numeric(adv_res$primary_strength), se$dtj)
+
+  kA_r <- as.numeric(se$np$array(se$jax$vmap(function(u, v) {
+    se$jnp$take(sg_fn(u, v, p_ast0[[1]] * ps, ps * p_ast0[[2]], p_ast0[[1]] * ps, ps * p_ast0[[2]]), 0L)
+  }, in_axes = list(0L, 0L))(d1$samples, d3$samples)))
+  kB_r <- as.numeric(se$np$array(se$jax$vmap(function(u, v) {
+    se$jnp$take(sg_fn(u, v, p_dag0[[1]] * ps, ps * p_dag0[[2]], p_dag0[[1]] * ps, ps * p_dag0[[2]]), 0L)
+  }, in_axes = list(0L, 0L))(d2$samples, d4$samples)))
+  Qtt_r <- as.numeric(se$np$array(se$jax$vmap(function(u, v) {
+    se$jnp$take(adv_res$QFXN(u, v, p_ast[[1]], p_ast[[2]], p_dag[[1]], p_dag[[2]]), 0L)
+  }, in_axes = list(0L, 0L))(d1$samples, d2$samples)))
+
+  expect_equal(unname(qb$contributions[["E1"]]), mean(kA_r * kB_r * Qtt_r), tolerance = 1e-6)
+  expect_error(strategize:::compute_quadrant_breakdown(adv_res, nMonte = 0L, verbose = FALSE), "nMonte")
+})
+
+test_that("exact L2 optimization handles single-factor NULL interactions and Full KKT equality constraints", {
+  skip_on_cran()
+  skip_if_no_jax()
+
+  withr::local_seed(99)
+  n <- 160L
+  W1 <- data.frame(f1 = sample(c("a", "b", "c"), n, replace = TRUE), stringsAsFactors = FALSE)
+  Y1 <- 0.5 + 0.12 * (W1$f1 == "a") - 0.08 * (W1$f1 == "b") + stats::rnorm(n, sd = 0.15)
+  p1 <- list(f1 = c(a = 0.2, b = 0.3, c = 0.5))
+
+  res_exact_1f <- suppressMessages(suppressWarnings(strategize(
+    Y = Y1, W = W1, p_list = p1,
+    lambda = 2.0, penalty_type = "L2",
+    diff = FALSE, force_gaussian = TRUE,
+    optim_type = "tryboth", compute_se = TRUE, nSGD = 10L
+  )))
+  pi_1f <- unlist(res_exact_1f$pi_star_point)
+  expect_true(all(is.finite(pi_1f)))
+  expect_equal(sum(pi_1f), 1.0, tolerance = 1e-5)
+  expect_true(all(pi_1f > 0 & pi_1f < 1))
+})

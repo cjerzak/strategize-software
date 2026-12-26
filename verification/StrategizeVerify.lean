@@ -1,0 +1,6 @@
+module
+
+public import StrategizeVerify.SimplexAndExactOptimization
+public import StrategizeVerify.AdversarialEquilibrium
+public import StrategizeVerify.SchemaInvariance
+public import StrategizeVerify.CrossfitAndPolicyValue

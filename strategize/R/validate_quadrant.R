@@ -113,6 +113,11 @@ plot_quadrant_breakdown <- function(result,
 #' @noRd
 compute_quadrant_breakdown <- function(result, nMonte, verbose) {
 
+  n_samples <- as.integer(nMonte)
+  if (is.na(n_samples) || n_samples < 1L) {
+    stop("nMonte must be a positive integer.")
+  }
+
   strenv <- result$strenv
   simple_quadrant <- function(Q_star = as.numeric(result$Q_point)) {
     P_A_entrant <- 0.5
@@ -164,9 +169,6 @@ compute_quadrant_breakdown <- function(result, nMonte, verbose) {
   # Estimate primary win probabilities using Monte Carlo
   # These are kappa_A and kappa_B from the model
   SEED <- strenv$jax$random$PRNGKey(as.integer(42))
-
-  # Sample profiles from entrant and field distributions
-  n_samples <- as.integer(nMonte)
 
   # Get sampling function
   if (!is.null(strenv$getMultinomialSamp)) {
@@ -247,16 +249,73 @@ compute_quadrant_breakdown <- function(result, nMonte, verbose) {
     return(simple_quadrant())
   }
 
-  kappa_pair <- function(v, v_prime, intercept, coeffs) {
-    strenv$jnp$take(
-      getQStar_diff_SingleGroup(
-        v,
-        v_prime,
-        intercept * primary_strength, primary_strength * coeffs,
-        intercept * primary_strength, primary_strength * coeffs
-      ),
-      0L
+  outcome_model_type_use <- result$outcome_model_type
+  if (is.null(outcome_model_type_use)) {
+    outcome_model_type_use <- result$outcome_model_view$metadata$outcome_model_type
+  }
+  if (is.null(outcome_model_type_use) && !is.null(q_env) &&
+      exists("outcome_model_type", envir = q_env, inherits = TRUE)) {
+    outcome_model_type_use <- get("outcome_model_type", envir = q_env, inherits = TRUE)
+  }
+  if (is.null(outcome_model_type_use)) {
+    outcome_model_type_use <- "glm"
+  }
+  outcome_model_type_use <- tolower(as.character(outcome_model_type_use))
+
+  neural_ctx <- if (!is.null(q_env)) {
+    groups_pool <- if (exists("GroupsPool", envir = q_env, inherits = TRUE)) {
+      get("GroupsPool", envir = q_env, inherits = TRUE)
+    } else {
+      NULL
+    }
+    tryCatch(
+      build_primary_model_context(q_env, outcome_model_type_use, groups_pool),
+      error = function(e) list(use_neural = FALSE)
     )
+  } else {
+    list(use_neural = FALSE)
+  }
+  use_neural_primary <- isTRUE(neural_ctx$use_neural)
+  kappa_helpers <- if (use_neural_primary) {
+    compile_local <- function(fn) fn
+    tryCatch(
+      build_kappa_helpers(compile_local, primary_strength, neural_ctx,
+                          getQStar_diff_SingleGroup, allow_utilities = FALSE),
+      error = function(e) NULL
+    )
+  } else {
+    NULL
+  }
+
+  kappa_pair_ast_fn <- if (!is.null(kappa_helpers) && isTRUE(kappa_helpers$use_neural)) {
+    function(v, v_prime) kappa_helpers$kappa_pair_ast(v, v_prime, COEFFICIENTS_ast0)
+  } else {
+    function(v, v_prime) {
+      strenv$jnp$take(
+        getQStar_diff_SingleGroup(
+          v,
+          v_prime,
+          INTERCEPT_ast0 * primary_strength, primary_strength * COEFFICIENTS_ast0,
+          INTERCEPT_ast0 * primary_strength, primary_strength * COEFFICIENTS_ast0
+        ),
+        0L
+      )
+    }
+  }
+  kappa_pair_dag_fn <- if (!is.null(kappa_helpers) && isTRUE(kappa_helpers$use_neural)) {
+    function(v, v_prime) kappa_helpers$kappa_pair_dag(v, v_prime, COEFFICIENTS_dag0)
+  } else {
+    function(v, v_prime) {
+      strenv$jnp$take(
+        getQStar_diff_SingleGroup(
+          v,
+          v_prime,
+          INTERCEPT_dag0 * primary_strength, primary_strength * COEFFICIENTS_dag0,
+          INTERCEPT_dag0 * primary_strength, primary_strength * COEFFICIENTS_dag0
+        ),
+        0L
+      )
+    }
   }
   Qpop_pair <- function(t, u) {
     strenv$jnp$take(
@@ -314,12 +373,12 @@ compute_quadrant_breakdown <- function(result, nMonte, verbose) {
 
       kA <- strenv$jax$vmap(function(t_i){
         strenv$jax$vmap(function(t_j){
-          kappa_pair(t_i, t_j, INTERCEPT_ast0, COEFFICIENTS_ast0)
+          kappa_pair_ast_fn(t_i, t_j)
         }, in_axes = 0L)(cand_ast)
       }, in_axes = 0L)(cand_ast)
       kB <- strenv$jax$vmap(function(u_i){
         strenv$jax$vmap(function(u_j){
-          kappa_pair(u_i, u_j, INTERCEPT_dag0, COEFFICIENTS_dag0)
+          kappa_pair_dag_fn(u_i, u_j)
         }, in_axes = 0L)(cand_dag)
       }, in_axes = 0L)(cand_dag)
 
@@ -386,41 +445,114 @@ compute_quadrant_breakdown <- function(result, nMonte, verbose) {
       E3 = as.numeric(strenv$np$array(draw_stats$E3$mean())),
       E4 = as.numeric(strenv$np$array(draw_stats$E4$mean()))
     )
+  } else if (primary_pushforward == "linearized" && outcome_model_type_use != "neural") {
+    # All-pairs factored 4-quadrant pushforward matching InitializeQMonteFxns
+    kA_mat <- strenv$jax$vmap(function(t_i) {
+      strenv$jax$vmap(function(tp_j) {
+        kappa_pair_ast_fn(t_i, tp_j)
+      }, in_axes = 0L)(sample_field_A)
+    }, in_axes = 0L)(sample_entrant_A)
+    kB_mat <- strenv$jax$vmap(function(u_s) {
+      strenv$jax$vmap(function(up_r) {
+        kappa_pair_dag_fn(u_s, up_r)
+      }, in_axes = 0L)(sample_field_B)
+    }, in_axes = 0L)(sample_entrant_B)
+
+    P_A_entrant <- as.numeric(strenv$np$array(kA_mat$mean()))
+    P_B_entrant <- as.numeric(strenv$np$array(kB_mat$mean()))
+
+    C_tu <- strenv$jax$vmap(function(t_i) {
+      strenv$jax$vmap(function(u_s) {
+        Qpop_pair(t_i, u_s)
+      }, in_axes = 0L)(sample_entrant_B)
+    }, in_axes = 0L)(sample_entrant_A)
+    C_tu_field <- strenv$jax$vmap(function(t_i) {
+      strenv$jax$vmap(function(up_r) {
+        Qpop_pair(t_i, up_r)
+      }, in_axes = 0L)(sample_field_B)
+    }, in_axes = 0L)(sample_entrant_A)
+    C_field_u <- strenv$jax$vmap(function(tp_j) {
+      strenv$jax$vmap(function(u_s) {
+        Qpop_pair(tp_j, u_s)
+      }, in_axes = 0L)(sample_entrant_B)
+    }, in_axes = 0L)(sample_field_A)
+    C_field_field <- strenv$jax$vmap(function(tp_j) {
+      strenv$jax$vmap(function(up_r) {
+        Qpop_pair(tp_j, up_r)
+      }, in_axes = 0L)(sample_field_B)
+    }, in_axes = 0L)(sample_field_A)
+
+    one_q <- strenv$jnp$array(1.0, dtype = kA_mat$dtype)
+    nA_arr <- strenv$jnp$array(kA_mat$shape[[1L]], dtype = kA_mat$dtype)
+    nAf_arr <- strenv$jnp$array(kA_mat$shape[[2L]], dtype = kA_mat$dtype)
+    nB_arr <- strenv$jnp$array(kB_mat$shape[[1L]], dtype = kB_mat$dtype)
+    nBf_arr <- strenv$jnp$array(kB_mat$shape[[2L]], dtype = kB_mat$dtype)
+
+    wA_e <- strenv$jnp$expand_dims(kA_mat$mean(axis = 1L) / nA_arr, 1L)
+    wA_f <- strenv$jnp$expand_dims((one_q - kA_mat$mean(axis = 0L)) / nAf_arr, 1L)
+    wB_e <- strenv$jnp$expand_dims(kB_mat$mean(axis = 1L) / nB_arr, 0L)
+    wB_f <- strenv$jnp$expand_dims((one_q - kB_mat$mean(axis = 0L)) / nBf_arr, 0L)
+
+    contributions <- c(
+      E1 = as.numeric(strenv$np$array(strenv$jnp$sum(C_tu * wA_e * wB_e))),
+      E2 = as.numeric(strenv$np$array(strenv$jnp$sum(C_tu_field * wA_e * wB_f))),
+      E3 = as.numeric(strenv$np$array(strenv$jnp$sum(C_field_u * wA_f * wB_e))),
+      E4 = as.numeric(strenv$np$array(strenv$jnp$sum(C_field_field * wA_f * wB_f)))
+    )
   } else {
-    kA_vec <- strenv$jax$vmap(function(t_i, t_j) {
-      kappa_pair(t_i, t_j, INTERCEPT_ast0, COEFFICIENTS_ast0)
-    }, in_axes = list(0L, 0L))(sample_entrant_A, sample_field_A)
-    kB_vec <- strenv$jax$vmap(function(u_i, u_j) {
-      kappa_pair(u_i, u_j, INTERCEPT_dag0, COEFFICIENTS_dag0)
-    }, in_axes = list(0L, 0L))(sample_entrant_B, sample_field_B)
+    # Paired per-draw pushforward matching InitializeQMonteFxns_MCSampling (retaining Cov(kappa, Q))
+    kA_vec <- strenv$jnp$reshape(
+      strenv$jax$vmap(function(t_i, t_j) {
+        kappa_pair_ast_fn(t_i, t_j)
+      }, in_axes = list(0L, 0L))(sample_entrant_A, sample_field_A),
+      list(-1L)
+    )
+    kB_vec <- strenv$jnp$reshape(
+      strenv$jax$vmap(function(u_i, u_j) {
+        kappa_pair_dag_fn(u_i, u_j)
+      }, in_axes = list(0L, 0L))(sample_entrant_B, sample_field_B),
+      list(-1L)
+    )
 
     P_A_entrant <- as.numeric(strenv$np$array(kA_vec$mean()))
     P_B_entrant <- as.numeric(strenv$np$array(kB_vec$mean()))
 
-    Q_tt <- strenv$jax$vmap(function(t_i, u_i) {
-      Qpop_pair(t_i, u_i)
-    }, in_axes = list(0L, 0L))(sample_entrant_A, sample_entrant_B)$mean()
-    Q_tf <- strenv$jax$vmap(function(t_i, u_i) {
-      Qpop_pair(t_i, u_i)
-    }, in_axes = list(0L, 0L))(sample_entrant_A, sample_field_B)$mean()
-    Q_ft <- strenv$jax$vmap(function(t_i, u_i) {
-      Qpop_pair(t_i, u_i)
-    }, in_axes = list(0L, 0L))(sample_field_A, sample_entrant_B)$mean()
-    Q_ff <- strenv$jax$vmap(function(t_i, u_i) {
-      Qpop_pair(t_i, u_i)
-    }, in_axes = list(0L, 0L))(sample_field_A, sample_field_B)$mean()
-
-    weights <- c(
-      E1 = P_A_entrant * P_B_entrant,
-      E2 = P_A_entrant * (1 - P_B_entrant),
-      E3 = (1 - P_A_entrant) * P_B_entrant,
-      E4 = (1 - P_A_entrant) * (1 - P_B_entrant)
+    Q_tt_vec <- strenv$jnp$reshape(
+      strenv$jax$vmap(function(t_i, u_i) {
+        Qpop_pair(t_i, u_i)
+      }, in_axes = list(0L, 0L))(sample_entrant_A, sample_entrant_B),
+      list(-1L)
     )
-    contributions <- weights * c(
-      E1 = as.numeric(strenv$np$array(Q_tt)),
-      E2 = as.numeric(strenv$np$array(Q_tf)),
-      E3 = as.numeric(strenv$np$array(Q_ft)),
-      E4 = as.numeric(strenv$np$array(Q_ff))
+    Q_tf_vec <- strenv$jnp$reshape(
+      strenv$jax$vmap(function(t_i, u_i) {
+        Qpop_pair(t_i, u_i)
+      }, in_axes = list(0L, 0L))(sample_entrant_A, sample_field_B),
+      list(-1L)
+    )
+    Q_ft_vec <- strenv$jnp$reshape(
+      strenv$jax$vmap(function(t_i, u_i) {
+        Qpop_pair(t_i, u_i)
+      }, in_axes = list(0L, 0L))(sample_field_A, sample_entrant_B),
+      list(-1L)
+    )
+    Q_ff_vec <- strenv$jnp$reshape(
+      strenv$jax$vmap(function(t_i, u_i) {
+        Qpop_pair(t_i, u_i)
+      }, in_axes = list(0L, 0L))(sample_field_A, sample_field_B),
+      list(-1L)
+    )
+
+    one_q <- strenv$jnp$array(1.0, dtype = kA_vec$dtype)
+    E1_vec <- kA_vec * kB_vec * Q_tt_vec
+    E2_vec <- kA_vec * (one_q - kB_vec) * Q_tf_vec
+    E3_vec <- (one_q - kA_vec) * kB_vec * Q_ft_vec
+    E4_vec <- (one_q - kA_vec) * (one_q - kB_vec) * Q_ff_vec
+
+    contributions <- c(
+      E1 = as.numeric(strenv$np$array(E1_vec$mean())),
+      E2 = as.numeric(strenv$np$array(E2_vec$mean())),
+      E3 = as.numeric(strenv$np$array(E3_vec$mean())),
+      E4 = as.numeric(strenv$np$array(E4_vec$mean()))
     )
   }
 
